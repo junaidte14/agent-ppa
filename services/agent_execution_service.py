@@ -4,7 +4,7 @@ import hashlib
 from typing import Any
 from uuid import UUID
 
-from llm_interface import LLMClient
+from llm_interface import LLMClient, LLMRateLimitError
 from prompts import SYSTEM_PROMPT
 
 from tools.base import Tool
@@ -131,6 +131,38 @@ class AgentExecutionService:
             raise ValueError(
                 "Value must contain JSON-serializable data."
             ) from exc
+
+    def _check_tool_pre_execution(
+        self,
+        tool: Tool,
+        arguments: dict[str, Any],
+    ) -> str | None:
+        """
+        Run an optional tool-specific pre-execution check.
+
+        A failed check blocks execution. Exceptions fail closed.
+        """
+        checker = getattr(tool, "check_pre_execution", None)
+
+        if checker is None:
+            return None
+
+        try:
+            result = checker(arguments)
+
+        except Exception:
+            return (
+                "Tool pre-execution check failed. "
+                "The action was not performed."
+            )
+
+        if result is not None and not isinstance(result, str):
+            return (
+                "Tool pre-execution check returned an invalid result. "
+                "The action was not performed."
+            )
+
+        return result
 
     @staticmethod
     def _tool_call_parts(
@@ -293,6 +325,12 @@ class AgentExecutionService:
                 turn_id=turn_id,
                 state=state,
             )
+
+        except LLMRateLimitError as error:
+            # The execution state has already been checkpointed.
+            # Keep the turn running so recover_turn() can resume it.
+            error.turn_id = str(turn_id)
+            raise
 
         except Exception:
             current_turn = self.turn_service.get_turn(turn_id)
@@ -510,6 +548,25 @@ class AgentExecutionService:
                 )
                 continue
 
+            precheck_result = self._check_tool_pre_execution(
+                tool,
+                native_arguments,
+            )
+
+            if precheck_result is not None:
+                result = {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": tool.name,
+                    "content": precheck_result,
+                }
+
+                self._append_tool_result(
+                    turn_id,
+                    state,
+                    result,
+                )
+                continue
             if tool.requires_approval:
                 self._create_approval_intent(
                     turn_id=turn_id,
@@ -855,8 +912,29 @@ class AgentExecutionService:
                 "The associated agent turn does not exist."
             )
 
+        if turn["status"] == "completed":
+            messages = turn["execution_state"].get("messages", [])
+
+            reply = ""
+
+            for message in reversed(messages):
+                if (
+                    message.get("role") == "assistant"
+                    and not message.get("tool_calls")
+                ):
+                    reply = message.get("content") or ""
+                    break
+
+            return {
+                "status": "completed",
+                "turn_id": str(turn_id),
+                "reply": reply,
+            }
+
         if turn["status"] == "ready":
             self.turn_service.resume_turn(turn_id)
+
+            turn = self.turn_service.get_turn(turn_id)
 
         elif turn["status"] != "running":
             raise InvalidAgentTurnStateError(
@@ -865,6 +943,12 @@ class AgentExecutionService:
 
         state = turn["execution_state"]
         pending = state.get("pending_approval")
+
+        # The approval may already have been executed and its tool
+        # result checkpointed before the subsequent LLM request failed.
+        # In that case, continue from the saved execution state.
+        if pending is None:
+            return self.recover_turn(turn_id)
 
         if pending is None:
             raise AgentExecutionError(
@@ -930,12 +1014,25 @@ class AgentExecutionService:
                         native_arguments
                     )
 
-                    result = self._execute_idempotent_tool(
-                        call_id=call_id,
-                        tool=tool,
-                        native_arguments=native_arguments,
-                        json_arguments=json_arguments,
+                    precheck_result = self._check_tool_pre_execution(
+                        tool,
+                        native_arguments,
                     )
+
+                    if precheck_result is not None:
+                        result = self._tool_error_result(
+                            call_id,
+                            tool_name,
+                            precheck_result,
+                        )
+
+                    else:
+                        result = self._execute_idempotent_tool(
+                            call_id=call_id,
+                            tool=tool,
+                            native_arguments=native_arguments,
+                            json_arguments=json_arguments,
+                        )
 
                 except Exception as exc:
                     result = self._tool_error_result(

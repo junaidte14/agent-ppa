@@ -1,7 +1,10 @@
 from dataclasses import dataclass
 from typing import Callable, Any
+
 from pydantic import BaseModel, ValidationError
+
 from tools.retry import execute_with_retry, TransientToolError
+
 
 @dataclass
 class Tool:
@@ -14,17 +17,26 @@ class Tool:
     max_attempts: int = 1
     retry_delay_seconds: float = 0.5
 
+    # Return None when execution is permitted.
+    # Return a string when execution must be blocked.
+    pre_execution_check: (
+        Callable[[dict[str, Any]], str | None] | None
+    ) = None
+
     def to_llm_definition(self) -> dict:
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.args_schema.model_json_schema()
-            }
+                "parameters": self.args_schema.model_json_schema(),
+            },
         }
 
-    def validate_arguments(self, arguments_json: str) -> dict[str, Any]:
+    def validate_arguments(
+        self,
+        arguments_json: str,
+    ) -> dict[str, Any]:
         validated = self.args_schema.model_validate_json(
             arguments_json
         )
@@ -34,10 +46,7 @@ class Tool:
         self,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        validated = self.args_schema.model_validate(
-            arguments
-        )
-
+        validated = self.args_schema.model_validate(arguments)
         return validated.model_dump()
 
     def serialize_arguments(
@@ -47,35 +56,46 @@ class Tool:
         validated = self.args_schema.model_validate(arguments)
         return validated.model_dump(mode="json")
 
+    def check_pre_execution(
+        self,
+        arguments: dict[str, Any],
+    ) -> str | None:
+        if self.pre_execution_check is None:
+            return None
+
+        result = self.pre_execution_check(arguments)
+
+        if result is not None and not isinstance(result, str):
+            raise TypeError(
+                "pre_execution_check must return a string or None."
+            )
+
+        return result
+
     def request_approval(
         self,
         arguments: dict[str, Any],
         approval_callback: Callable[
             [str, dict[str, Any]], bool
-        ] | None = None
+        ] | None = None,
     ) -> bool:
-
         if not self.requires_approval:
             return True
 
         if approval_callback is None:
             return False
 
-        return approval_callback(
-            self.name,
-            arguments
-        ) is True
+        return approval_callback(self.name, arguments) is True
 
     def execute_validated(
         self,
-        arguments: dict[str, Any]
+        arguments: dict[str, Any],
     ) -> str:
-
         result = execute_with_retry(
             self.function,
             arguments,
             max_attempts=self.max_attempts,
-            base_delay_seconds=self.retry_delay_seconds
+            base_delay_seconds=self.retry_delay_seconds,
         )
 
         if not isinstance(result, str):
@@ -90,17 +110,14 @@ class Tool:
         arguments_json: str,
         approval_callback: Callable[
             [str, dict[str, Any]], bool
-        ] | None = None
+        ] | None = None,
     ) -> str:
-
         try:
-            arguments = self.validate_arguments(
-                arguments_json
-            )
+            arguments = self.validate_arguments(arguments_json)
 
             if not self.request_approval(
                 arguments,
-                approval_callback
+                approval_callback,
             ):
                 if self.requires_approval and approval_callback is None:
                     return (
@@ -109,6 +126,11 @@ class Tool:
                     )
 
                 return "Tool execution cancelled by user."
+
+            check_result = self.check_pre_execution(arguments)
+
+            if check_result is not None:
+                return check_result
 
             return self.execute_validated(arguments)
 
@@ -126,6 +148,6 @@ class Tool:
             ValueError,
             TypeError,
             ZeroDivisionError,
-            OverflowError
+            OverflowError,
         ) as error:
             return f"Tool execution error: {error}"

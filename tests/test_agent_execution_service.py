@@ -6,7 +6,7 @@ from uuid import uuid4, UUID
 from unittest.mock import Mock
 
 import pytest
-
+from llm_interface import LLMRateLimitError
 from services.agent_execution_service import (
     AgentExecutionService,
     AgentExecutionError,
@@ -22,11 +22,13 @@ class FakeTool:
         permission="notes:create",
         requires_approval=False,
         result="tool result",
+        pre_execution_check=None,
     ):
         self.name = name
         self.required_permission = permission
         self.requires_approval = requires_approval
         self.result = result
+        self.pre_execution_check = pre_execution_check
         self.executions = 0
         self.last_arguments = None
 
@@ -39,11 +41,16 @@ class FakeTool:
     def serialize_arguments(self, arguments):
         return dict(arguments)
 
+    def check_pre_execution(self, arguments):
+        if self.pre_execution_check is None:
+            return None
+
+        return self.pre_execution_check(arguments)
+
     def execute_validated(self, arguments):
         self.executions += 1
         self.last_arguments = arguments
         return self.result
-
 
 class FakeLLM:
     def __init__(self, responses):
@@ -56,9 +63,13 @@ class FakeLLM:
         if not self.responses:
             raise RuntimeError("No fake LLM response available.")
 
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
 
+        if isinstance(response, Exception):
+            raise response
 
+        return response
+    
 class FakeTurnService:
     def __init__(self):
         self.turns = {}
@@ -1038,3 +1049,256 @@ def test_resume_rejects_pending_approval():
 
 def test_maximum_tool_round_constant_is_five():
     assert MAX_TOOL_ROUNDS == 5
+
+# ---------------------------------------------------------
+# Pre-execution checks
+# ---------------------------------------------------------
+
+def test_nonexistent_note_does_not_request_approval():
+    not_found = json.dumps({
+        "status": "not_found",
+        "message": "The requested note does not exist.",
+    })
+
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        pre_execution_check=lambda arguments: not_found,
+    )
+
+    service, conversation_id, _, turns, approvals, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call(
+                        "call_delete_missing",
+                        "notes:delete",
+                    )
+                ),
+                assistant_reply("That note does not exist."),
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete the missing note.",
+    )
+
+    assert result["status"] == "completed"
+    assert result["reply"] == "That note does not exist."
+
+    assert tool.executions == 0
+    assert approvals.approvals == {}
+    assert idempotency.executions_claimed == []
+
+    turn = turns.get_turn(result["turn_id"])
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert len(tool_results) == 1
+    assert json.loads(tool_results[0]["content"])["status"] == "not_found"
+
+
+def test_note_disappearing_while_approval_pending_blocks_deletion():
+    note_exists = {"value": True}
+
+    def check_note(arguments):
+        if not note_exists["value"]:
+            return json.dumps({
+                "status": "not_found",
+                "message": "The requested note does not exist.",
+            })
+
+        return None
+
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Deleted",
+        pre_execution_check=check_note,
+    )
+
+    service, conversation_id, _, turns, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    "call_delete_race",
+                    "notes:delete",
+                )
+            ),
+            assistant_reply("The note no longer exists."),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete this note.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    # Simulate another operation deleting the note while approval
+    # is waiting for the user.
+    note_exists["value"] = False
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    resumed = service.resume_after_approval(approval_id)
+
+    assert resumed["status"] == "completed"
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+    turn = turns.get_turn(result["turn_id"])
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert len(tool_results) == 1
+    assert json.loads(tool_results[0]["content"])["status"] == "not_found"
+
+
+# ---------------------------------------------------------
+# Rate-limit recovery
+# ---------------------------------------------------------
+
+def test_rate_limit_after_approved_tool_recovers_without_reexecution():
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Note deleted.",
+    )
+
+    responses = [
+        assistant_with_tools(
+            tool_call(
+                "call_delete_rate_limit",
+                "notes:delete",
+            )
+        ),
+        LLMRateLimitError("Groq TPM limit exceeded."),
+        assistant_reply("The note was deleted successfully."),
+    ]
+
+    (
+        service,
+        conversation_id,
+        fake_llm,
+        turns,
+        _,
+        idempotency,
+    ) = make_service(
+        responses,
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete this note.",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    # The tool should execute and checkpoint its result before the
+    # subsequent LLM request raises a rate-limit exception.
+    with pytest.raises(LLMRateLimitError):
+        service.resume_after_approval(approval_id)
+
+    turn = turns.get_turn(result["turn_id"])
+
+    assert turn["status"] == "running"
+    assert turn["execution_state"]["pending_approval"] is None
+
+    assert tool.executions == 1
+    assert idempotency.executions_claimed == [
+        "call_delete_rate_limit"
+    ]
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert len(tool_results) == 1
+    assert tool_results[0]["content"] == "Note deleted."
+
+    # Retrying must recover the running turn, not process the
+    # already-completed approval again.
+    recovered = service.resume_after_approval(approval_id)
+
+    assert recovered["status"] == "completed"
+    assert recovered["reply"] == (
+        "The note was deleted successfully."
+    )
+
+    assert tool.executions == 1
+    assert idempotency.executions_claimed == [
+        "call_delete_rate_limit"
+    ]
+
+    turn = turns.get_turn(result["turn_id"])
+    assert turn["status"] == "completed"
+
+
+def test_initial_chat_rate_limit_preserves_running_turn():
+    tool = FakeTool("notes:create")
+
+    service, conversation_id, fake_llm, turns, _, _ = make_service(
+        [
+            LLMRateLimitError("Provider rate limit exceeded."),
+            assistant_reply("Your note request is ready to continue."),
+        ],
+        {"notes:create": tool},
+    )
+
+    with pytest.raises(LLMRateLimitError) as captured:
+        service.start_turn(
+            conversation_id,
+            "Create a note.",
+        )
+
+    turn_id = captured.value.turn_id
+
+    assert turn_id is not None
+
+    turn = turns.get_turn(turn_id)
+
+    assert turn is not None
+    assert turn["status"] == "running"
+
+    # Recovery should retry the interrupted LLM request.
+    recovered = service.recover_turn(UUID(turn_id))
+
+    assert recovered["status"] == "completed"
+    assert recovered["reply"] == (
+        "Your note request is ready to continue."
+    )
+
+    assert fake_llm.calls == 2
+
+    turn = turns.get_turn(turn_id)
+    assert turn["status"] == "completed"

@@ -4,7 +4,7 @@ from threading import RLock
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-
+from llm_interface import LLMRateLimitError
 from api.dependencies.chat import get_agent_execution_service
 from api.schemas.chat import (
     ApprovalDecisionRequest,
@@ -119,6 +119,30 @@ def _resume_approval(
                 approval_id
             )
 
+        except LLMRateLimitError as error:
+            logger.warning(
+                "LLM rate limit while resuming approval %s: %s",
+                approval_id,
+                error,
+            )
+
+            headers = {}
+
+            if error.retry_after_seconds is not None:
+                headers["Retry-After"] = str(
+                    max(1, int(error.retry_after_seconds))
+                )
+
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "The approval decision was saved and the tool result "
+                    "may already be checkpointed. The agent turn is "
+                    "preserved. Retry the resume request."
+                ),
+                headers=headers or None,
+            ) from error
+        
         except (
             AgentExecutionError,
             AgentTurnNotFoundError,

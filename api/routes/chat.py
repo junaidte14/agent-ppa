@@ -3,7 +3,7 @@ import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from litellm import RateLimitError
+from llm_interface import LLMRateLimitError
 
 from api.dependencies.chat import (
     get_agent_execution_service,
@@ -125,19 +125,32 @@ def chat(
             detail="The agent turn is in an invalid state.",
         ) from error
 
-    except RateLimitError as error:
+    except LLMRateLimitError as error:
         logger.warning(
             "LLM provider rate limit reached for conversation %s: %s",
             conversation_id,
             error,
         )
 
+        detail = {
+            "message": (
+                "The AI provider is temporarily rate-limiting requests. "
+                "The agent turn has been preserved for recovery."
+            ),
+            "turn_id": error.turn_id,
+        }
+
+        headers = {}
+
+        if error.retry_after_seconds is not None:
+            headers["Retry-After"] = str(
+                max(1, int(error.retry_after_seconds))
+            )
+
         raise HTTPException(
             status_code=429,
-            detail=(
-                "The AI provider is temporarily rate-limiting requests. "
-                "Please retry shortly."
-            ),
+            detail=detail,
+            headers=headers or None,
         ) from error
 
     except Exception as error:

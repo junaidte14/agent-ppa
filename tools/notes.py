@@ -128,6 +128,27 @@ def search_notes(
         **result,
     })
 
+def check_note_exists(
+    arguments: dict[str, Any],
+) -> str | None:
+    """
+    Prevent approval requests for notes that do not exist.
+
+    The same check is performed again immediately before
+    executing an approved deletion.
+    """
+    note_id = arguments["note_id"]
+
+    note = notes_service.get_note(note_id)
+
+    if note is None:
+        return _json_result({
+            "status": "not_found",
+            "message": "The requested note does not exist.",
+        })
+
+    return None
+
 NOTE_TOOLS = [
     Tool(
         name="create_note",
@@ -168,6 +189,7 @@ NOTE_TOOLS = [
         function=delete_note,
         required_permission="notes:delete",
         requires_approval=True,
+        pre_execution_check=check_note_exists,
     ),
     Tool(
         name="list_notes",

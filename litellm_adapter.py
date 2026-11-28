@@ -1,7 +1,18 @@
+
 from typing import Any
 
-from litellm import completion
+from litellm import completion, RateLimitError
+
 from config import settings
+from llm_interface import LLMRateLimitError
+
+
+def _call_completion(**kwargs):
+    try:
+        return completion(**kwargs)
+
+    except RateLimitError as error:
+        raise LLMRateLimitError(str(error)) from error
 
 
 class LiteLLMAdapter:
@@ -22,12 +33,21 @@ class LiteLLMAdapter:
         self,
         messages: list[dict[str, str]],
     ) -> str:
-        response = completion(
-            model=self.model,
-            messages=messages,
-            timeout=30,
-            num_retries=self.num_retries,
-        )
+        try:
+            response = _call_completion(
+                model=self.model,
+                messages=messages,
+                timeout=30,
+                num_retries=self.num_retries,
+            )
+
+        except LLMRateLimitError:
+            raise
+
+        except Exception as error:
+            raise RuntimeError(
+                f"LLM request failed: {error}"
+            ) from error
 
         content = response.choices[0].message.content
 
@@ -41,15 +61,23 @@ class LiteLLMAdapter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        try:
+            response = _call_completion(
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                timeout=30,
+                num_retries=self.num_retries,
+            )
 
-        response = completion(
-            model=self.model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-            timeout=30,
-            num_retries=self.num_retries,
-        )
+        except LLMRateLimitError:
+            raise
+
+        except Exception as error:
+            raise RuntimeError(
+                f"LLM tool request failed: {error}"
+            ) from error
 
         message = response.choices[0].message
 
