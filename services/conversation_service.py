@@ -230,10 +230,13 @@ class ConversationService:
 
             return True
 
+    
     def append_messages(
         self,
         conversation_id: UUID,
         messages: list[dict[str, Any]],
+        agent_turn_id: UUID | None = None,
+        message_keys: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not isinstance(messages, list) or not messages:
             raise ValueError("Messages must be a non-empty list.")
@@ -242,6 +245,42 @@ class ConversationService:
             self._normalize_message(message)
             for message in messages
         ]
+
+        # Persistence identifiers are optional for backward compatibility.
+        if agent_turn_id is None and message_keys is not None:
+            raise ValueError(
+                "agent_turn_id is required when message_keys are provided."
+            )
+
+        if agent_turn_id is not None:
+            if not isinstance(agent_turn_id, UUID):
+                raise ValueError("agent_turn_id must be a UUID.")
+
+            if not isinstance(message_keys, list):
+                raise ValueError(
+                    "message_keys must be provided for agent-turn messages."
+                )
+
+            if len(message_keys) != len(normalized_messages):
+                raise ValueError(
+                    "There must be exactly one message key per message."
+                )
+
+            for message_key in message_keys:
+                if not isinstance(message_key, str) or not message_key.strip():
+                    raise ValueError(
+                        "Every message key must be a non-empty string."
+                    )
+
+                if len(message_key) > 255:
+                    raise ValueError(
+                        "Message keys cannot exceed 255 characters."
+                    )
+
+            if len(set(message_keys)) != len(message_keys):
+                raise ValueError(
+                    "Message keys must be unique within a batch."
+                )
 
         with self.session_factory() as session:
             with session.begin():
@@ -289,11 +328,21 @@ class ConversationService:
 
                 saved_messages = []
 
-                for message in normalized_messages:
+                for index, message in enumerate(normalized_messages):
+                    message_key = (
+                        message_keys[index]
+                        if message_keys is not None
+                        else None
+                    )
+
                     saved_message = ConversationRepository.add_message(
-                        session,
-                        conversation_id,
-                        message,
+                        session=session,
+                        conversation_id=conversation_id,
+                        message_data=message,
+                        agent_turn_id=(
+                            agent_turn_id if message_key is not None else None
+                        ),
+                        message_key=message_key,
                     )
 
                     saved_messages.append(

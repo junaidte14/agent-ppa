@@ -3,6 +3,7 @@ import json
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -1261,3 +1262,37 @@ def test_reconciliation_does_not_bypass_authorization(
 
     assert "Tool authorization error" in result
     assert execution_count == 0
+
+def test_validate_argument_dict_accepts_valid_arguments():
+    tool = registry.TOOL_REGISTRY["calculator"]
+
+    arguments = {
+        "expression": "10 + 5"
+    }
+
+    validated = tool.validate_argument_dict(arguments)
+
+    assert validated == arguments
+
+
+def test_validate_argument_dict_rejects_invalid_arguments():
+    tool = registry.TOOL_REGISTRY["calculator"]
+
+    arguments = {
+        "expression": 123
+    }
+
+    with pytest.raises(ValidationError):
+        tool.validate_argument_dict(arguments)
+
+
+def test_validate_argument_dict_rejects_unexpected_fields():
+    tool = registry.TOOL_REGISTRY["calculator"]
+
+    arguments = {
+        "expression": "10 + 5",
+        "unexpected": "value",
+    }
+
+    with pytest.raises(ValidationError):
+        tool.validate_argument_dict(arguments)

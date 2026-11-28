@@ -3,9 +3,14 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from database.models import Conversation, ConversationMessage
+
+
+class MessagePersistenceConflictError(Exception):
+    """Raised when a persistence key is reused for different message data."""
 
 
 class ConversationRepository:
@@ -85,6 +90,8 @@ class ConversationRepository:
         session: Session,
         conversation_id: UUID,
         message_data: dict[str, Any],
+        agent_turn_id: UUID | None = None,
+        message_key: str | None = None,
     ) -> ConversationMessage:
         role = message_data.get("role")
 
@@ -96,26 +103,90 @@ class ConversationRepository:
         if content is not None and not isinstance(content, str):
             raise ValueError("Message content must be a string or None.")
 
-        message = ConversationMessage(
-            conversation_id=conversation_id,
-            role=role,
-            content=content,
-            message_data=dict(message_data),
-        )
+        if (agent_turn_id is None) != (message_key is None):
+            raise ValueError(
+                "agent_turn_id and message_key must be provided together."
+            )
 
-        session.add(message)
+        if message_key is not None:
+            if not isinstance(message_key, str) or not message_key.strip():
+                raise ValueError("Message key cannot be empty.")
 
-        # Update conversation activity whenever a message is added.
-        session.execute(
-            update(Conversation)
-            .where(Conversation.id == conversation_id)
-            .values(updated_at=func.now())
-        )
+            if len(message_key) > 255:
+                raise ValueError("Message key cannot exceed 255 characters.")
+
+        values = {
+            "conversation_id": conversation_id,
+            "role": role,
+            "content": content,
+            "message_data": dict(message_data),
+            "agent_turn_id": agent_turn_id,
+            "message_key": message_key,
+        }
+
+        if agent_turn_id is None:
+            message = ConversationMessage(**values)
+            session.add(message)
+            session.flush()
+            session.refresh(message)
+            saved_message = message
+
+        else:
+            statement = (
+                insert(ConversationMessage)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    constraint="uq_conversation_messages_turn_message_key"
+                )
+                .returning(ConversationMessage.id)
+            )
+
+            inserted_id = session.scalar(statement)
+
+            if inserted_id is not None:
+                saved_message = session.get(
+                    ConversationMessage,
+                    inserted_id,
+                )
+            else:
+                existing_statement = select(
+                    ConversationMessage
+                ).where(
+                    ConversationMessage.agent_turn_id == agent_turn_id,
+                    ConversationMessage.message_key == message_key,
+                )
+
+                saved_message = session.scalar(existing_statement)
+
+                if saved_message is None:
+                    raise RuntimeError(
+                        "Message conflict occurred, but the existing "
+                        "message could not be retrieved."
+                    )
+
+                if (
+                    saved_message.conversation_id != conversation_id
+                    or saved_message.role != role
+                    or saved_message.content != content
+                    or saved_message.message_data != dict(message_data)
+                ):
+                    raise MessagePersistenceConflictError(
+                        "The message persistence key already exists "
+                        "with different message data."
+                    )
+
+        # Update conversation activity only when a new message is inserted.
+        # A duplicate retry should not create unnecessary activity updates.
+        if agent_turn_id is None or inserted_id is not None:
+            session.execute(
+                update(Conversation)
+                .where(Conversation.id == conversation_id)
+                .values(updated_at=func.now())
+            )
 
         session.flush()
-        session.refresh(message)
 
-        return message
+        return saved_message
 
     @staticmethod
     def list_messages(

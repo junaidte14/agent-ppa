@@ -30,6 +30,16 @@ class Tool:
         )
         return validated.model_dump()
 
+    def validate_argument_dict(
+        self,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        validated = self.args_schema.model_validate(
+            arguments
+        )
+
+        return validated.model_dump()
+
     def serialize_arguments(
         self,
         arguments: dict[str, Any],

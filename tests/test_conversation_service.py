@@ -7,6 +7,10 @@ from sqlalchemy import func, select
 from database.connection import SessionLocal
 from database.models import ConversationMessage
 from services.conversation_service import ConversationService
+from services.agent_turn_service import agent_turn_service
+from repositories.conversation_repository import (
+    MessagePersistenceConflictError,
+)
 
 
 @pytest.fixture
@@ -25,15 +29,12 @@ def tracked_conversation_ids(conversation_service):
             UUID(conversation_id)
         )
 
-
 def create_tracked_conversation(
     conversation_service,
     tracked_conversation_ids,
-    title="Test conversation",
+    title="New conversation",
 ):
-    conversation = conversation_service.create_conversation(
-        title=title
-    )
+    conversation = conversation_service.create_conversation(title)
 
     tracked_conversation_ids.append(conversation["id"])
 
@@ -511,3 +512,169 @@ def test_generated_title_normalizes_whitespace_and_truncates(
     assert result["title"].endswith("...")
     assert "\n" not in result["title"]
     assert "  " not in result["title"]
+
+@pytest.fixture
+def create_tracked_agent_turn(
+    conversation_service,
+    tracked_conversation_ids,
+):
+    def create_turn(conversation_id):
+        turn = agent_turn_service.create_turn(
+            conversation_id=UUID(conversation_id),
+            execution_state={
+                "round_number": 0,
+                "current_tool_index": 0,
+            },
+        )
+
+        return UUID(turn["id"])
+
+    return create_turn
+
+def test_append_messages_with_agent_turn_keys(
+    conversation_service,
+    tracked_conversation_ids,
+    create_tracked_agent_turn,
+):
+    conversation = create_tracked_conversation(
+        conversation_service,
+        tracked_conversation_ids,
+    )
+
+    conversation_id = UUID(conversation["id"])
+    turn_id = create_tracked_agent_turn(conversation["id"])
+
+    messages = [
+        {"role": "assistant", "content": "Processing"},
+        {
+            "role": "tool",
+            "tool_call_id": "call_123",
+            "content": '{"status": "completed"}',
+        },
+    ]
+
+    saved = conversation_service.append_messages(
+        conversation_id,
+        messages,
+        agent_turn_id=turn_id,
+        message_keys=[
+            "assistant:round_0",
+            "tool_result:call_123",
+        ],
+    )
+
+    assert len(saved) == 2
+
+    with SessionLocal() as session:
+        stored = list(
+            session.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.agent_turn_id == turn_id
+                )
+            ).all()
+        )
+
+    assert len(stored) == 2
+    assert {message.message_key for message in stored} == {
+        "assistant:round_0",
+        "tool_result:call_123",
+    }
+
+def test_append_messages_is_idempotent(
+    conversation_service,
+    tracked_conversation_ids,
+    create_tracked_agent_turn,
+):
+    conversation = create_tracked_conversation(
+        conversation_service,
+        tracked_conversation_ids,
+    )
+
+    conversation_id = UUID(conversation["id"])
+    turn_id = create_tracked_agent_turn(conversation["id"])
+
+    message = {
+        "role": "tool",
+        "tool_call_id": "call_123",
+        "content": '{"status": "deleted"}',
+    }
+
+    first = conversation_service.append_messages(
+        conversation_id,
+        [message],
+        agent_turn_id=turn_id,
+        message_keys=["tool_result:call_123"],
+    )
+
+    second = conversation_service.append_messages(
+        conversation_id,
+        [message],
+        agent_turn_id=turn_id,
+        message_keys=["tool_result:call_123"],
+    )
+
+    assert first[0]["id"] == second[0]["id"]
+
+    retrieved = conversation_service.get_conversation(
+        conversation_id
+    )
+
+    assert len(retrieved["messages"]) == 1
+
+def test_append_messages_rejects_conflicting_duplicate(
+    conversation_service,
+    tracked_conversation_ids,
+    create_tracked_agent_turn,
+):
+    conversation = create_tracked_conversation(
+        conversation_service,
+        tracked_conversation_ids,
+    )
+
+    conversation_id = UUID(conversation["id"])
+    turn_id = create_tracked_agent_turn(conversation["id"])
+
+    conversation_service.append_messages(
+        conversation_id,
+        [{"role": "tool", "content": "First result"}],
+        agent_turn_id=turn_id,
+        message_keys=["tool_result:call_123"],
+    )
+
+    with pytest.raises(MessagePersistenceConflictError):
+        conversation_service.append_messages(
+            conversation_id,
+            [{"role": "tool", "content": "Different result"}],
+            agent_turn_id=turn_id,
+            message_keys=["tool_result:call_123"],
+        )
+
+    retrieved = conversation_service.get_conversation(
+        conversation_id
+    )
+
+    assert len(retrieved["messages"]) == 1
+    assert retrieved["messages"][0]["content"] == "First result"
+
+def test_append_messages_rejects_mismatched_persistence_keys(
+    conversation_service,
+    tracked_conversation_ids,
+    create_tracked_agent_turn,
+):
+    conversation = create_tracked_conversation(
+        conversation_service,
+        tracked_conversation_ids,
+    )
+
+    turn_id = create_tracked_agent_turn(conversation["id"])
+
+    with pytest.raises(ValueError):
+        conversation_service.append_messages(
+            UUID(conversation["id"]),
+            [
+                {"role": "assistant", "content": "First"},
+                {"role": "assistant", "content": "Second"},
+            ],
+            agent_turn_id=turn_id,
+            message_keys=["only_one_key"],
+        )

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Identity,
@@ -29,6 +30,20 @@ class ConversationMessage(Base):
             "message_order",
             name="uq_conversation_messages_message_order",
         ),
+        UniqueConstraint(
+            "agent_turn_id",
+            "message_key",
+            name="uq_conversation_messages_turn_message_key",
+        ),
+        CheckConstraint(
+            """
+            (agent_turn_id IS NULL AND message_key IS NULL)
+            OR
+            (agent_turn_id IS NOT NULL AND message_key IS NOT NULL
+             AND length(trim(message_key)) > 0)
+            """,
+            name="ck_conversation_messages_turn_message_key",
+        ),
         Index(
             "ix_conversation_messages_conversation_order",
             "conversation_id",
@@ -52,6 +67,17 @@ class ConversationMessage(Base):
         PostgreSQLUUID(as_uuid=True),
         ForeignKey("conversations.id", ondelete="CASCADE"),
         nullable=False,
+    )
+
+    agent_turn_id: Mapped[UUID | None] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("agent_turns.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+
+    message_key: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
     )
 
     role: Mapped[str] = mapped_column(
