@@ -11,6 +11,7 @@ export interface ConversationSummary {
 export interface ConversationMessage {
   id: string;
   conversation_id: string;
+  agent_turn_id: string | null;
   message_order: number;
   role: string;
   content: string | null;

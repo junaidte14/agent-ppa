@@ -1,6 +1,12 @@
-
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare, Plus } from "lucide-react";
+import {
+  MessageSquare,
+  Plus,
+  ShieldAlert,
+  Check,
+  X,
+  Loader2,
+} from "lucide-react";
 
 import {
   getConversation,
@@ -11,7 +17,14 @@ import {
   type ConversationSummary,
 } from "../../services/conversationService";
 
-import { sendChatMessage } from "../../services/chatService";
+import {
+  sendChatMessage,
+  getPendingApprovals,
+  decideApproval,
+  type Approval,
+  type ApprovalDecision,
+} from "../../services/chatService";
+
 import type { ChatMessage as ChatMessageType } from "./chat.types";
 
 import ChatInput from "./ChatInput";
@@ -57,6 +70,25 @@ function toChatMessages(
     .filter((message) => message.content.trim().length > 0);
 }
 
+function findConversationApproval(
+  messages: ConversationMessage[],
+  approvals: Approval[],
+): Approval | null {
+  const turnIds = new Set(
+    messages
+      .map((message) => message.agent_turn_id)
+      .filter((id): id is string => Boolean(id)),
+  );
+
+  return (
+    approvals.find(
+      (approval) =>
+        approval.decision === "pending" &&
+        turnIds.has(approval.agent_turn_id),
+    ) ?? null
+  );
+}
+
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   const [conversationId, setConversationId] = useState<string>();
@@ -79,6 +111,12 @@ export default function ChatPage() {
   const [totalConversations, setTotalConversations] = useState(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
+  const [activeApproval, setActiveApproval] = useState<Approval | null>(null);
+
+  const [isDecidingApproval, setIsDecidingApproval] = useState(false);
+
+  const [approvalDecisionToRetry, setApprovalDecisionToRetry] = useState<ApprovalDecision | null>(null);
+
   // Prevent an older conversation request from replacing a newer selection.
   const conversationRequestId = useRef(0);
 
@@ -98,7 +136,6 @@ export default function ChatPage() {
     }
   }
 
-  // Load saved conversations when the Chat page opens.
   useEffect(() => {
     let active = true;
 
@@ -145,9 +182,11 @@ export default function ChatPage() {
     setHistoryError(null);
 
     try {
-      const result = await getConversations(20, conversations.length);
+      const result = await getConversations(
+        20,
+        conversations.length,
+      );
 
-      // Append results while avoiding duplicate conversation IDs.
       setConversations((current) => {
         const existingIds = new Set(
           current.map((conversation) => conversation.id),
@@ -175,24 +214,54 @@ export default function ChatPage() {
   async function handleSelectConversation(
     selectedConversationId: string,
   ) {
-    if (isSending || isLoadingConversation) return;
+    if (
+      isSending ||
+      isLoadingConversation ||
+      isDecidingApproval
+    ) {
+      return;
+    }
+
     if (selectedConversationId === conversationId) return;
 
     const requestId = ++conversationRequestId.current;
 
     setIsLoadingConversation(true);
     setError(null);
+    setActiveApproval(null);
+    setApprovalDecisionToRetry(null);
 
     try {
       const conversation = await getConversation(
         selectedConversationId,
       );
 
-      // Ignore the response if another selection was made meanwhile.
       if (requestId !== conversationRequestId.current) return;
 
       setConversationId(conversation.id);
       setMessages(toChatMessages(conversation.messages));
+
+      // Restore an approval that may have been pending before a refresh.
+      try {
+        const pendingApprovals = await getPendingApprovals();
+
+        if (requestId !== conversationRequestId.current) return;
+
+        const matchingApproval = findConversationApproval(
+          conversation.messages,
+          pendingApprovals,
+        );
+
+        setActiveApproval(matchingApproval);
+      } catch (approvalError) {
+        if (requestId !== conversationRequestId.current) return;
+
+        setError(
+          approvalError instanceof Error
+            ? `Conversation loaded, but pending approvals could not be restored: ${approvalError.message}`
+            : "Conversation loaded, but pending approvals could not be restored.",
+        );
+      }
     } catch (err) {
       if (requestId === conversationRequestId.current) {
         setError(
@@ -209,7 +278,14 @@ export default function ChatPage() {
   }
 
   async function handleSend(message: string) {
-    if (isSending || isLoadingConversation) return;
+    if (
+      isSending ||
+      isLoadingConversation ||
+      isDecidingApproval ||
+      activeApproval
+    ) {
+      return;
+    }
 
     setError(null);
 
@@ -230,10 +306,20 @@ export default function ChatPage() {
 
       setConversationId(response.conversation_id);
 
-      setMessages((current) => [
-        ...current,
-        createMessage("assistant", response.reply),
-      ]);
+      if (response.status === "approval_required") {
+        if (!response.approval) {
+          throw new Error(
+            "The assistant requested approval, but the API returned no approval details.",
+          );
+        }
+
+        setActiveApproval(response.approval);
+      } else if (response.reply?.trim()) {
+        setMessages((current) => [
+          ...current,
+          createMessage("assistant", response.reply!),
+        ]);
+      }
 
       await refreshConversations();
     } catch (err) {
@@ -243,18 +329,74 @@ export default function ChatPage() {
           : "Something went wrong while contacting the assistant.",
       );
 
-      // The backend may have persisted the user message even if
-      // the assistant request failed.
       await refreshConversations();
     } finally {
       setIsSending(false);
     }
   }
 
+  async function handleApprovalDecision(
+    decision: ApprovalDecision,
+  ) {
+    if (!activeApproval || isDecidingApproval) return;
+    if (
+      approvalDecisionToRetry !== null &&
+      approvalDecisionToRetry !== decision
+    ) {
+      return;
+    }
+
+    setIsDecidingApproval(true);
+    setError(null);
+
+    try {
+      const response = await decideApproval(
+        activeApproval.id,
+        decision,
+      );
+
+      setApprovalDecisionToRetry(null);
+
+      if (response.status === "approval_required") {
+        if (!response.next_approval) {
+          throw new Error(
+            "The agent is waiting for another approval, but no approval details were returned.",
+          );
+        }
+
+        setActiveApproval(response.next_approval);
+      } else {
+        setActiveApproval(null);
+
+        if (response.reply?.trim()) {
+          setMessages((current) => [
+            ...current,
+            createMessage("assistant", response.reply!),
+          ]);
+        }
+      }
+
+      await refreshConversations();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not process the approval decision. You can retry the same decision.",
+      );
+      setApprovalDecisionToRetry(decision);
+    } finally {
+      setIsDecidingApproval(false);
+    }
+  }
+
   async function handleDeleteConversation(
     deletedId: string,
   ): Promise<boolean> {
-    if (isSending || isLoadingConversation) {
+    if (
+      isSending ||
+      isLoadingConversation ||
+      isDecidingApproval
+    ) {
       return false;
     }
 
@@ -273,8 +415,12 @@ export default function ChatPage() {
         conversationRequestId.current += 1;
         setConversationId(undefined);
         setMessages([]);
+        setActiveApproval(null);
+        setApprovalDecisionToRetry(null);
         setError(null);
-        setTotalConversations((current) => Math.max(0, current - 1));
+        setTotalConversations((current) =>
+          Math.max(0, current - 1),
+        );
         setIsLoadingConversation(false);
       }
 
@@ -291,21 +437,21 @@ export default function ChatPage() {
   }
 
   async function handleRenameConversation(
-    conversationId: string,
+    selectedConversationId: string,
     title: string,
   ): Promise<boolean> {
     setHistoryError(null);
 
     try {
       const updatedConversation = await renameConversation(
-        conversationId,
+        selectedConversationId,
         title,
       );
 
       setConversations((current) =>
         current
           .map((conversation) =>
-            conversation.id === conversationId
+            conversation.id === selectedConversationId
               ? updatedConversation
               : conversation,
           )
@@ -329,16 +475,29 @@ export default function ChatPage() {
   }
 
   function startNewConversation() {
-    if (isSending || isLoadingConversation) return;
+    if (
+      isSending ||
+      isLoadingConversation ||
+      isDecidingApproval
+    ) {
+      return;
+    }
 
-    // Invalidate any conversation-loading request still in progress.
     conversationRequestId.current += 1;
 
     setMessages([]);
     setConversationId(undefined);
+    setActiveApproval(null);
+    setApprovalDecisionToRetry(null);
     setError(null);
     setIsLoadingConversation(false);
   }
+
+  const chatDisabled =
+    isSending ||
+    isLoadingConversation ||
+    isDecidingApproval ||
+    activeApproval !== null;
 
   return (
     <section className="chat-page">
@@ -351,7 +510,11 @@ export default function ChatPage() {
         <button
           className="chat-new-button"
           onClick={startNewConversation}
-          disabled={isSending || isLoadingConversation}
+          disabled={
+            isSending ||
+            isLoadingConversation ||
+            isDecidingApproval
+          }
         >
           <Plus size={17} />
           New conversation
@@ -383,15 +546,111 @@ export default function ChatPage() {
                 <div className="chat-empty-icon">
                   <MessageSquare size={27} />
                 </div>
+
                 <h2>How can I help you?</h2>
+
                 <p>
                   Ask a question, analyze text, or work with your notes.
                 </p>
               </div>
             ) : (
               messages.map((message) => (
-                <ChatMessage key={message.id} message={message} />
+                <ChatMessage
+                  key={message.id}
+                  message={message}
+                />
               ))
+            )}
+
+            {activeApproval && (
+              <div className="approval-card">
+                <div className="approval-card-header">
+                  <div className="approval-icon">
+                    <ShieldAlert size={20} />
+                  </div>
+
+                  <div>
+                    <h3>Approval required</h3>
+                    <p>
+                      The assistant wants to execute an action that
+                      requires your permission.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="approval-tool">
+                  <span className="approval-label">
+                    Requested tool
+                  </span>
+
+                  <code>{activeApproval.tool_name}</code>
+                </div>
+
+                <div className="approval-arguments">
+                  <span className="approval-label">
+                    Validated arguments
+                  </span>
+
+                  <pre>
+                    {JSON.stringify(
+                      activeApproval.arguments,
+                      null,
+                      2,
+                    )}
+                  </pre>
+                </div>
+
+                <div className="approval-warning">
+                  Review the action and its arguments before deciding.
+                  Approval allows the backend to execute this action.
+                </div>
+
+                <div className="approval-actions">
+                  <button
+                    type="button"
+                    className="approval-reject-button"
+                    onClick={() => void handleApprovalDecision("rejected")}
+                    disabled={
+                      isDecidingApproval ||
+                      approvalDecisionToRetry === "approved"
+                    }
+                  >
+                    {isDecidingApproval ? (
+                      <Loader2 size={16} className="approval-spinner" />
+                    ) : (
+                      <X size={16} />
+                    )}
+                    {approvalDecisionToRetry === "rejected"
+                      ? "Retry rejection"
+                      : "Reject"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="approval-approve-button"
+                    onClick={() => void handleApprovalDecision("approved")}
+                    disabled={
+                      isDecidingApproval ||
+                      approvalDecisionToRetry === "rejected"
+                    }
+                  >
+                    {isDecidingApproval ? (
+                      <Loader2 size={16} className="approval-spinner" />
+                    ) : (
+                      <Check size={16} />
+                    )}
+                    {approvalDecisionToRetry === "approved"
+                      ? "Retry approval"
+                      : "Approve and execute"}
+                  </button>
+                </div>
+
+                {isDecidingApproval && (
+                  <p className="approval-processing">
+                    Saving your decision and resuming the assistant...
+                  </p>
+                )}
+              </div>
             )}
 
             {isSending && (
@@ -408,10 +667,18 @@ export default function ChatPage() {
           )}
 
           <div className="chat-composer">
+            {activeApproval && (
+              <p className="approval-composer-notice">
+                Resolve the pending approval before sending another
+                message in this conversation.
+              </p>
+            )}
+
             <ChatInput
               onSend={handleSend}
-              disabled={isSending || isLoadingConversation}
+              disabled={chatDisabled}
             />
+
             <p className="chat-disclaimer">
               The assistant can make mistakes. Verify important actions.
             </p>

@@ -16,12 +16,12 @@ class ConversationSummary(BaseModel):
 class ConversationMessageResponse(BaseModel):
     id: UUID
     conversation_id: UUID
+    agent_turn_id: UUID | None = None
     message_order: int
     role: str
     content: str | None
     message_data: dict[str, Any]
     created_at: datetime
-
 
 class ConversationDetail(ConversationSummary):
     messages: list[ConversationMessageResponse]

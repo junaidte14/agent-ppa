@@ -43,6 +43,11 @@ class ConversationService:
         return {
             "id": str(message.id),
             "conversation_id": str(message.conversation_id),
+            "agent_turn_id": (
+                str(message.agent_turn_id)
+                if message.agent_turn_id is not None
+                else None
+            ),
             "message_order": message.message_order,
             "role": message.role,
             "content": message.content,
