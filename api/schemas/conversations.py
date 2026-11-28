@@ -1,9 +1,11 @@
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
+
+from api.schemas.chat import ApprovalResponse
 
 
 class ConversationSummary(BaseModel):
@@ -23,6 +25,7 @@ class ConversationMessageResponse(BaseModel):
     message_data: dict[str, Any]
     created_at: datetime
 
+
 class ConversationDetail(ConversationSummary):
     messages: list[ConversationMessageResponse]
 
@@ -40,8 +43,23 @@ class ConversationRenameRequest(BaseModel):
 
         return value
 
+
 class ConversationListResponse(BaseModel):
     items: list[ConversationSummary]
     total: int
     limit: int
     offset: int
+
+
+class ConversationRecoveryResponse(BaseModel):
+    conversation_id: UUID
+    turn_id: UUID | None = None
+
+    status: Literal[
+        "no_active_turn",
+        "completed",
+        "approval_required",
+    ]
+
+    reply: str | None = None
+    approval: ApprovalResponse | None = None

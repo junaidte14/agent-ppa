@@ -1,3 +1,4 @@
+
 import { useEffect, useRef, useState } from "react";
 import {
   MessageSquare,
@@ -11,6 +12,7 @@ import {
 import {
   getConversation,
   getConversations,
+  recoverConversation,
   renameConversation,
   deleteConversation,
   type ConversationMessage,
@@ -19,7 +21,6 @@ import {
 
 import {
   sendChatMessage,
-  getPendingApprovals,
   decideApproval,
   type Approval,
   type ApprovalDecision,
@@ -70,25 +71,6 @@ function toChatMessages(
     .filter((message) => message.content.trim().length > 0);
 }
 
-function findConversationApproval(
-  messages: ConversationMessage[],
-  approvals: Approval[],
-): Approval | null {
-  const turnIds = new Set(
-    messages
-      .map((message) => message.agent_turn_id)
-      .filter((id): id is string => Boolean(id)),
-  );
-
-  return (
-    approvals.find(
-      (approval) =>
-        approval.decision === "pending" &&
-        turnIds.has(approval.agent_turn_id),
-    ) ?? null
-  );
-}
-
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   const [conversationId, setConversationId] = useState<string>();
@@ -103,6 +85,9 @@ export default function ChatPage() {
   const [isLoadingConversation, setIsLoadingConversation] =
     useState(false);
 
+  const [isRecoveringTurn, setIsRecoveringTurn] = useState(false);
+  const [canRetryRecovery, setCanRetryRecovery] = useState(false);
+
   const [isSending, setIsSending] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
@@ -111,11 +96,14 @@ export default function ChatPage() {
   const [totalConversations, setTotalConversations] = useState(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
-  const [activeApproval, setActiveApproval] = useState<Approval | null>(null);
+  const [activeApproval, setActiveApproval] = useState<Approval | null>(
+    null,
+  );
 
   const [isDecidingApproval, setIsDecidingApproval] = useState(false);
 
-  const [approvalDecisionToRetry, setApprovalDecisionToRetry] = useState<ApprovalDecision | null>(null);
+  const [approvalDecisionToRetry, setApprovalDecisionToRetry] =
+    useState<ApprovalDecision | null>(null);
 
   // Prevent an older conversation request from replacing a newer selection.
   const conversationRequestId = useRef(0);
@@ -211,12 +199,85 @@ export default function ChatPage() {
     }
   }
 
+  async function recoverSelectedConversation(
+    selectedConversationId: string,
+    requestId: number,
+  ) {
+    setIsRecoveringTurn(true);
+    setCanRetryRecovery(false);
+
+    try {
+      const recovery = await recoverConversation(
+        selectedConversationId,
+      );
+
+      if (requestId !== conversationRequestId.current) return;
+
+      if (
+        recovery.status === "approval_required" &&
+        !recovery.approval
+      ) {
+        throw new Error(
+          "The backend reports that approval is required, but returned no approval details.",
+        );
+      }
+
+      // The recovery operation may have persisted additional messages.
+      // Reload the authoritative conversation transcript.
+      const updatedConversation = await getConversation(
+        selectedConversationId,
+      );
+
+      if (requestId !== conversationRequestId.current) return;
+
+      setMessages(toChatMessages(updatedConversation.messages));
+
+      if (recovery.status === "approval_required") {
+        setActiveApproval(recovery.approval);
+      } else {
+        setActiveApproval(null);
+      }
+
+      setApprovalDecisionToRetry(null);
+      setCanRetryRecovery(false);
+      setError(null);
+    } catch (err) {
+      if (requestId !== conversationRequestId.current) return;
+
+      setCanRetryRecovery(true);
+
+      setError(
+        err instanceof Error
+          ? `Conversation loaded, but agent recovery failed: ${err.message}`
+          : "Conversation loaded, but agent recovery failed. You can retry.",
+      );
+    } finally {
+      if (requestId === conversationRequestId.current) {
+        setIsRecoveringTurn(false);
+      }
+    }
+  }
+
+  async function handleRetryRecovery() {
+    if (!conversationId || isRecoveringTurn) return;
+
+    const requestId = conversationRequestId.current;
+
+    setError(null);
+
+    await recoverSelectedConversation(
+      conversationId,
+      requestId,
+    );
+  }
+
   async function handleSelectConversation(
     selectedConversationId: string,
   ) {
     if (
       isSending ||
       isLoadingConversation ||
+      isRecoveringTurn ||
       isDecidingApproval
     ) {
       return;
@@ -228,6 +289,7 @@ export default function ChatPage() {
 
     setIsLoadingConversation(true);
     setError(null);
+    setCanRetryRecovery(false);
     setActiveApproval(null);
     setApprovalDecisionToRetry(null);
 
@@ -241,27 +303,11 @@ export default function ChatPage() {
       setConversationId(conversation.id);
       setMessages(toChatMessages(conversation.messages));
 
-      // Restore an approval that may have been pending before a refresh.
-      try {
-        const pendingApprovals = await getPendingApprovals();
-
-        if (requestId !== conversationRequestId.current) return;
-
-        const matchingApproval = findConversationApproval(
-          conversation.messages,
-          pendingApprovals,
-        );
-
-        setActiveApproval(matchingApproval);
-      } catch (approvalError) {
-        if (requestId !== conversationRequestId.current) return;
-
-        setError(
-          approvalError instanceof Error
-            ? `Conversation loaded, but pending approvals could not be restored: ${approvalError.message}`
-            : "Conversation loaded, but pending approvals could not be restored.",
-        );
-      }
+      // Recover the persisted agent turn, not just pending approvals.
+      await recoverSelectedConversation(
+        selectedConversationId,
+        requestId,
+      );
     } catch (err) {
       if (requestId === conversationRequestId.current) {
         setError(
@@ -281,6 +327,7 @@ export default function ChatPage() {
     if (
       isSending ||
       isLoadingConversation ||
+      isRecoveringTurn ||
       isDecidingApproval ||
       activeApproval
     ) {
@@ -288,6 +335,7 @@ export default function ChatPage() {
     }
 
     setError(null);
+    setCanRetryRecovery(false);
 
     setMessages((current) => [
       ...current,
@@ -339,6 +387,7 @@ export default function ChatPage() {
     decision: ApprovalDecision,
   ) {
     if (!activeApproval || isDecidingApproval) return;
+
     if (
       approvalDecisionToRetry !== null &&
       approvalDecisionToRetry !== decision
@@ -346,15 +395,20 @@ export default function ChatPage() {
       return;
     }
 
+    const decidedApproval = activeApproval;
+    const selectedConversationId = conversationId;
+
     setIsDecidingApproval(true);
     setError(null);
 
     try {
       const response = await decideApproval(
-        activeApproval.id,
+        decidedApproval.id,
         decision,
       );
 
+      // The decision has been accepted by the backend.
+      // Do not allow the opposite decision to be submitted.
       setApprovalDecisionToRetry(null);
 
       if (response.status === "approval_required") {
@@ -367,12 +421,28 @@ export default function ChatPage() {
         setActiveApproval(response.next_approval);
       } else {
         setActiveApproval(null);
+      }
 
-        if (response.reply?.trim()) {
-          setMessages((current) => [
-            ...current,
-            createMessage("assistant", response.reply!),
-          ]);
+      // Reload the persisted transcript to avoid duplicate messages.
+      if (selectedConversationId) {
+        try {
+          const updatedConversation = await getConversation(
+            selectedConversationId,
+          );
+
+          if (
+            selectedConversationId === conversationId
+          ) {
+            setMessages(
+              toChatMessages(updatedConversation.messages),
+            );
+          }
+        } catch (refreshError) {
+          setError(
+            refreshError instanceof Error
+              ? `The decision was processed, but the conversation could not be refreshed: ${refreshError.message}`
+              : "The decision was processed, but the conversation could not be refreshed.",
+          );
         }
       }
 
@@ -383,6 +453,7 @@ export default function ChatPage() {
           ? err.message
           : "Could not process the approval decision. You can retry the same decision.",
       );
+
       setApprovalDecisionToRetry(decision);
     } finally {
       setIsDecidingApproval(false);
@@ -395,6 +466,7 @@ export default function ChatPage() {
     if (
       isSending ||
       isLoadingConversation ||
+      isRecoveringTurn ||
       isDecidingApproval
     ) {
       return false;
@@ -413,15 +485,18 @@ export default function ChatPage() {
 
       if (deletedId === conversationId) {
         conversationRequestId.current += 1;
+
         setConversationId(undefined);
         setMessages([]);
         setActiveApproval(null);
         setApprovalDecisionToRetry(null);
+        setCanRetryRecovery(false);
         setError(null);
         setTotalConversations((current) =>
           Math.max(0, current - 1),
         );
         setIsLoadingConversation(false);
+        setIsRecoveringTurn(false);
       }
 
       return true;
@@ -478,6 +553,7 @@ export default function ChatPage() {
     if (
       isSending ||
       isLoadingConversation ||
+      isRecoveringTurn ||
       isDecidingApproval
     ) {
       return;
@@ -489,13 +565,16 @@ export default function ChatPage() {
     setConversationId(undefined);
     setActiveApproval(null);
     setApprovalDecisionToRetry(null);
+    setCanRetryRecovery(false);
     setError(null);
     setIsLoadingConversation(false);
+    setIsRecoveringTurn(false);
   }
 
   const chatDisabled =
     isSending ||
     isLoadingConversation ||
+    isRecoveringTurn ||
     isDecidingApproval ||
     activeApproval !== null;
 
@@ -513,6 +592,7 @@ export default function ChatPage() {
           disabled={
             isSending ||
             isLoadingConversation ||
+            isRecoveringTurn ||
             isDecidingApproval
           }
         >
@@ -562,6 +642,13 @@ export default function ChatPage() {
               ))
             )}
 
+            {isRecoveringTurn && (
+              <div className="chat-typing-indicator">
+                <Loader2 size={15} className="approval-spinner" />
+                Recovering your previous agent turn...
+              </div>
+            )}
+
             {activeApproval && (
               <div className="approval-card">
                 <div className="approval-card-header">
@@ -609,17 +696,23 @@ export default function ChatPage() {
                   <button
                     type="button"
                     className="approval-reject-button"
-                    onClick={() => void handleApprovalDecision("rejected")}
+                    onClick={() =>
+                      void handleApprovalDecision("rejected")
+                    }
                     disabled={
                       isDecidingApproval ||
                       approvalDecisionToRetry === "approved"
                     }
                   >
                     {isDecidingApproval ? (
-                      <Loader2 size={16} className="approval-spinner" />
+                      <Loader2
+                        size={16}
+                        className="approval-spinner"
+                      />
                     ) : (
                       <X size={16} />
                     )}
+
                     {approvalDecisionToRetry === "rejected"
                       ? "Retry rejection"
                       : "Reject"}
@@ -628,17 +721,23 @@ export default function ChatPage() {
                   <button
                     type="button"
                     className="approval-approve-button"
-                    onClick={() => void handleApprovalDecision("approved")}
+                    onClick={() =>
+                      void handleApprovalDecision("approved")
+                    }
                     disabled={
                       isDecidingApproval ||
                       approvalDecisionToRetry === "rejected"
                     }
                   >
                     {isDecidingApproval ? (
-                      <Loader2 size={16} className="approval-spinner" />
+                      <Loader2
+                        size={16}
+                        className="approval-spinner"
+                      />
                     ) : (
                       <Check size={16} />
                     )}
+
                     {approvalDecisionToRetry === "approved"
                       ? "Retry approval"
                       : "Approve and execute"}
@@ -652,17 +751,28 @@ export default function ChatPage() {
                 )}
               </div>
             )}
-
-            {isSending && (
-              <div className="chat-typing-indicator">
-                PPA Assistant is thinking...
-              </div>
-            )}
           </div>
 
           {error && (
             <div className="chat-error" role="alert">
-              {error}
+              <p>{error}</p>
+
+              {canRetryRecovery && conversationId && (
+                <button
+                  type="button"
+                  className="chat-new-button"
+                  onClick={() => void handleRetryRecovery()}
+                  disabled={isRecoveringTurn}
+                >
+                  {isRecoveringTurn ? (
+                    <Loader2
+                      size={15}
+                      className="approval-spinner"
+                    />
+                  ) : null}
+                  Retry recovery
+                </button>
+              )}
             </div>
           )}
 

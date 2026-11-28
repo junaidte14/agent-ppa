@@ -1,5 +1,6 @@
 
 import { apiClient } from "./apiClient";
+import type { Approval } from "./chatService";
 
 export interface ConversationSummary {
   id: string;
@@ -30,6 +31,14 @@ export interface ConversationListResponse {
   offset: number;
 }
 
+export interface ConversationRecoveryResponse {
+  conversation_id: string;
+  turn_id: string | null;
+  status: "no_active_turn" | "completed" | "approval_required";
+  reply: string | null;
+  approval: Approval | null;
+}
+
 export function getConversations(
   limit = 20,
   offset = 0,
@@ -49,6 +58,15 @@ export function getConversation(
 ): Promise<ConversationDetail> {
   return apiClient.get(
     `/api/conversations/${conversationId}`,
+  );
+}
+
+export function recoverConversation(
+  conversationId: string,
+): Promise<ConversationRecoveryResponse> {
+  return apiClient.post(
+    `/api/conversations/${conversationId}/recover`,
+    {},
   );
 }
 

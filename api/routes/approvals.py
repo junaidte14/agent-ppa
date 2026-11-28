@@ -1,8 +1,7 @@
 
 import logging
-from threading import RLock
 from uuid import UUID
-
+from api.dependencies.turn_locks import get_turn_lock
 from fastapi import APIRouter, Depends, HTTPException
 from llm_interface import LLMRateLimitError
 from api.dependencies.chat import get_agent_execution_service
@@ -39,22 +38,6 @@ router = APIRouter(
 
 def get_approval_service() -> ApprovalService:
     return approval_service
-
-
-# Local coordination prevents two requests in the same API process
-# from resuming the same turn simultaneously.
-# This is NOT a distributed lock for multiple API workers.
-_turn_locks: dict[UUID, RLock] = {}
-_turn_locks_guard = RLock()
-
-
-def get_turn_lock(turn_id: UUID) -> RLock:
-    with _turn_locks_guard:
-        if turn_id not in _turn_locks:
-            _turn_locks[turn_id] = RLock()
-
-        return _turn_locks[turn_id]
-
 
 def _completed_result(
     turn: dict,

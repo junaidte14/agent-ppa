@@ -1302,3 +1302,198 @@ def test_initial_chat_rate_limit_preserves_running_turn():
 
     turn = turns.get_turn(turn_id)
     assert turn["status"] == "completed"
+
+
+# ---------------------------------------------------------
+# Recovery after approval decision and interruption
+# ---------------------------------------------------------
+
+def test_recover_running_turn_with_pending_approval_returns_existing_approval():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, turns, approvals, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call("call_recover_pending", "notes:delete")
+                )
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    turn_id = UUID(result["turn_id"])
+    approval_id = result["approval"]["id"]
+
+    # Simulate an interruption after the turn has become running,
+    # but before the pending approval has been resumed.
+    turns.turns[str(turn_id)]["status"] = "running"
+
+    recovered = service.recover_turn(turn_id)
+
+    assert recovered["status"] == "approval_required"
+    assert recovered["approval"]["id"] == approval_id
+
+    assert len(approvals.approvals) == 1
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+
+def test_recover_running_turn_with_approved_decision_resumes_tool():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Note deleted.",
+    )
+
+    service, conversation_id, _, turns, _, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call(
+                        "call_recover_approved",
+                        "notes:delete",
+                    )
+                ),
+                assistant_reply("The note was deleted."),
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+    turn_id = UUID(result["turn_id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    # Simulate a crash after the decision transaction committed
+    # and the turn transitioned to ready, followed by resume_turn().
+    turns.resume_turn(turn_id)
+
+    assert turns.get_turn(turn_id)["status"] == "running"
+
+    recovered = service.recover_turn(turn_id)
+
+    assert recovered["status"] == "completed"
+    assert recovered["reply"] == "The note was deleted."
+    assert tool.executions == 1
+
+    assert idempotency.executions_claimed == [
+        "call_recover_approved"
+    ]
+
+    assert turns.get_turn(turn_id)["status"] == "completed"
+
+
+def test_recover_running_turn_with_rejected_decision_never_executes_tool():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, turns, _, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call(
+                        "call_recover_rejected",
+                        "notes:delete",
+                    )
+                ),
+                assistant_reply("The deletion was rejected."),
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+    turn_id = UUID(result["turn_id"])
+
+    service.decide_approval(
+        approval_id,
+        "rejected",
+    )
+
+    # Simulate interruption after ready -> running.
+    turns.resume_turn(turn_id)
+
+    recovered = service.recover_turn(turn_id)
+
+    assert recovered["status"] == "completed"
+    assert recovered["reply"] == "The deletion was rejected."
+
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+    assert turns.get_turn(turn_id)["status"] == "completed"
+
+
+def test_recover_running_turn_recreates_missing_approval():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, turns, approvals, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call(
+                        "call_recreate_approval",
+                        "notes:delete",
+                    )
+                )
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    turn_id = UUID(result["turn_id"])
+    old_approval_id = result["approval"]["id"]
+
+    # Simulate an interrupted creation sequence with a saved intent
+    # but no persisted approval record.
+    del approvals.approvals[old_approval_id]
+    del approvals.keys["call_recreate_approval"]
+
+    turns.turns[str(turn_id)]["status"] = "running"
+
+    recovered = service.recover_turn(turn_id)
+
+    assert recovered["status"] == "approval_required"
+    assert recovered["approval"]["id"] != old_approval_id
+    assert recovered["approval"]["decision"] == "pending"
+
+    assert len(approvals.approvals) == 1
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []

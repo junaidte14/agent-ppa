@@ -950,11 +950,6 @@ class AgentExecutionService:
         if pending is None:
             return self.recover_turn(turn_id)
 
-        if pending is None:
-            raise AgentExecutionError(
-                "The agent turn has no pending approval state."
-            )
-
         if pending["approval_id"] not in (None, str(approval_id)):
             raise AgentExecutionError(
                 "The pending approval does not match this request."
@@ -1112,6 +1107,38 @@ class AgentExecutionService:
     # Recovery entry point
     # ---------------------------------------------------------
 
+
+    @staticmethod
+    def _validate_recovered_approval(
+        turn_id: UUID,
+        pending: dict[str, Any],
+        approval: dict[str, Any],
+    ) -> None:
+        """
+        Verify that the persisted approval belongs to the exact
+        pending tool call being recovered.
+        """
+        if approval["agent_turn_id"] != str(turn_id):
+            raise AgentExecutionError(
+                "Recovered approval belongs to a different agent turn."
+            )
+
+        if approval["idempotency_key"] != pending["tool_call_id"]:
+            raise AgentExecutionError(
+                "Recovered approval has a different idempotency key."
+            )
+
+        if approval["tool_name"] != pending["tool_name"]:
+            raise AgentExecutionError(
+                "Recovered approval has a different tool name."
+            )
+
+        if approval["arguments"] != pending["arguments"]:
+            raise AgentExecutionError(
+                "Recovered approval arguments do not match the saved intent."
+            )
+
+    
     def recover_turn(
         self,
         turn_id: UUID,
@@ -1139,27 +1166,66 @@ class AgentExecutionService:
             )
 
             if approval is None:
-                # The approval creation transaction may not have
-                # completed. Retry it using the persisted intent.
-                return self._ensure_approval_request(
-                    turn_id,
-                    state,
+                # Approval creation and the transition to
+                # waiting_for_approval are committed atomically.
+                # A missing approval here indicates inconsistent state.
+                raise AgentExecutionError(
+                    "Waiting turn has no persisted approval request."
+                )
+
+            self._validate_recovered_approval(
+                turn_id,
+                pending,
+                approval,
+            )
+
+            if approval["decision"] != "pending":
+                raise AgentExecutionError(
+                    "Waiting turn has an approval that is already decided."
                 )
 
             pending["approval_id"] = approval["id"]
             pending["approval_creation_pending"] = False
 
-            self._save_state(
-                turn_id,
-                state,
-            )
+            self._save_state(turn_id, state)
 
             return {
-                "status": (
-                    "approval_required"
-                    if approval["decision"] == "pending"
-                    else "approval_decided"
-                ),
+                "status": "approval_required",
+                "turn_id": str(turn_id),
+                "approval": approval,
+            }
+
+            pending = state.get("pending_approval")
+
+            if pending is None:
+                raise AgentExecutionError(
+                    "Waiting turn has no pending approval state."
+                )
+
+            approval = self.approval_service.get_by_idempotency_key(
+                pending["tool_call_id"]
+            )
+
+            if approval is None:
+                # Retry approval creation using the persisted intent.
+                return self._ensure_approval_request(
+                    turn_id,
+                    state,
+                )
+
+            self._validate_recovered_approval(
+                turn_id,
+                pending,
+                approval,
+            )
+
+            pending["approval_id"] = approval["id"]
+            pending["approval_creation_pending"] = False
+
+            self._save_state(turn_id, state)
+
+            return {
+                "status": "approval_required",
                 "turn_id": str(turn_id),
                 "approval": approval,
             }
@@ -1181,6 +1247,12 @@ class AgentExecutionService:
                     "Could not find the approval associated with this turn."
                 )
 
+            self._validate_recovered_approval(
+                turn_id,
+                pending,
+                approval,
+            )
+
             return self.resume_after_approval(
                 UUID(approval["id"])
             )
@@ -1189,11 +1261,50 @@ class AgentExecutionService:
             pending = state.get("pending_approval")
 
             if pending is not None:
-                return self._ensure_approval_request(
-                    turn_id,
-                    state,
+                approval = self.approval_service.get_by_idempotency_key(
+                    pending["tool_call_id"]
                 )
 
+                if approval is None:
+                    # The approval may not have been created before
+                    # the interruption. Retry using the saved intent.
+                    return self._ensure_approval_request(
+                        turn_id,
+                        state,
+                    )
+
+                self._validate_recovered_approval(
+                    turn_id,
+                    pending,
+                    approval,
+                )
+
+                pending["approval_id"] = approval["id"]
+                pending["approval_creation_pending"] = False
+
+                self._save_state(turn_id, state)
+
+                if approval["decision"] == "pending":
+                    return {
+                        "status": "approval_required",
+                        "turn_id": str(turn_id),
+                        "approval": approval,
+                    }
+
+                # Critical recovery case:
+                # The approval decision was committed, the turn was
+                # transitioned back to running, but execution did not
+                # finish before the interruption.
+                #
+                # resume_after_approval() uses the persisted decision
+                # and original idempotency key. It will not trust
+                # arguments supplied by the frontend.
+                return self.resume_after_approval(
+                    UUID(approval["id"])
+                )
+
+            # No approval is pending. Continue any interrupted
+            # multi-tool sequence from its saved index.
             if state.get("tool_calls"):
                 result = self._process_tool_calls(
                     turn_id,
@@ -1221,5 +1332,4 @@ class AgentExecutionService:
             "status": turn["status"],
             "turn_id": str(turn_id),
         }
-
 
