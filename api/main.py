@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.routes.chat import router as chat_router
 from api.routes.notes import router as notes_router
 from api.routes.conversations import router as conversations_router
+from api.routes.approvals import router as approvals_router
 
 
 app = FastAPI(
@@ -24,10 +25,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Register feature routers.
 app.include_router(notes_router)
 app.include_router(chat_router)
 app.include_router(conversations_router)
+app.include_router(approvals_router)
 
 
 @app.get("/api/health")

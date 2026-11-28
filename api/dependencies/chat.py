@@ -1,12 +1,26 @@
+
+from fastapi import Depends
+
 from litellm_adapter import LiteLLMAdapter
 from llm_interface import LLMClient
 
 from tools.policy import DEFAULT_TOOL_POLICY, ToolPolicy
 from tools.registry import TOOL_REGISTRY
 
+from services.agent_execution_service import AgentExecutionService
+
 
 def get_llm() -> LLMClient:
     return LiteLLMAdapter()
+
+
+def get_agent_execution_service(
+    llm: LLMClient = Depends(get_llm),
+) -> AgentExecutionService:
+    return AgentExecutionService(
+        llm=llm,
+        policy=DEFAULT_TOOL_POLICY,
+    )
 
 
 APPROVAL_REQUIRED_PERMISSIONS = frozenset(

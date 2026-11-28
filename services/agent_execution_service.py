@@ -235,13 +235,37 @@ class AgentExecutionService:
         self,
         conversation_id: UUID,
         user_message: str,
+        prior_messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError(
                 "User message must be a non-empty string."
             )
 
+        if prior_messages is None:
+            prior_messages = []
+
+        if not isinstance(prior_messages, list):
+            raise ValueError(
+                "Prior messages must be a list."
+            )
+
         state = self._initial_state()
+
+        # Reuse persisted conversation history as LLM context.
+        # System instructions are added separately by _build_messages().
+        for message in prior_messages:
+            if not isinstance(message, dict):
+                raise ValueError(
+                    "Every prior message must be a dictionary."
+                )
+
+            if message.get("role") == "system":
+                continue
+
+            state["messages"].append(
+                self._normalize_json(message)
+            )
 
         user_message_data = {
             "role": "user",
@@ -271,7 +295,6 @@ class AgentExecutionService:
             )
 
         except Exception:
-            # Do not overwrite a turn already waiting for approval.
             current_turn = self.turn_service.get_turn(turn_id)
 
             if (
@@ -468,13 +491,17 @@ class AgentExecutionService:
             )
 
             if tool is None:
-                result = self._tool_error(
-                    call_id,
-                    tool_name,
-                    json_arguments if json_arguments is not None else {},
+                error_message = (
+                    json_arguments.get("error", "Invalid tool call.")
+                    if json_arguments is not None
+                    else "Invalid tool call."
                 )
 
-                result["content"] = json_arguments["error"]
+                result = self._tool_error_result(
+                    call_id,
+                    tool_name,
+                    error_message,
+                )
 
                 self._append_tool_result(
                     turn_id,

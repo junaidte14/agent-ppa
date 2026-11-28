@@ -1,0 +1,299 @@
+
+import logging
+from threading import RLock
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from api.dependencies.chat import get_agent_execution_service
+from api.schemas.chat import (
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    ApprovalResponse,
+)
+
+from services.agent_execution_service import (
+    AgentExecutionService,
+    AgentExecutionError,
+)
+from services.agent_turn_service import (
+    AgentTurnNotFoundError,
+    InvalidAgentTurnStateError,
+)
+from services.approval_service import (
+    ApprovalService,
+    ApprovalNotFoundError,
+    ApprovalAlreadyDecidedError,
+    InvalidApprovalStateError,
+    approval_service,
+)
+
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/approvals",
+    tags=["Approvals"],
+)
+
+
+def get_approval_service() -> ApprovalService:
+    return approval_service
+
+
+# Local coordination prevents two requests in the same API process
+# from resuming the same turn simultaneously.
+# This is NOT a distributed lock for multiple API workers.
+_turn_locks: dict[UUID, RLock] = {}
+_turn_locks_guard = RLock()
+
+
+def get_turn_lock(turn_id: UUID) -> RLock:
+    with _turn_locks_guard:
+        if turn_id not in _turn_locks:
+            _turn_locks[turn_id] = RLock()
+
+        return _turn_locks[turn_id]
+
+
+def _completed_result(
+    turn: dict,
+) -> dict:
+    messages = turn["execution_state"].get("messages", [])
+
+    reply = ""
+
+    for message in reversed(messages):
+        if (
+            message.get("role") == "assistant"
+            and not message.get("tool_calls")
+        ):
+            reply = message.get("content") or ""
+            break
+
+    return {
+        "status": "completed",
+        "turn_id": turn["id"],
+        "reply": reply,
+    }
+
+
+def _resume_approval(
+    approval_id: UUID,
+    execution_service: AgentExecutionService,
+    approval_service_instance: ApprovalService,
+) -> dict:
+    approval = approval_service_instance.get_approval(
+        approval_id
+    )
+
+    if approval is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval request not found.",
+        )
+
+    if approval["decision"] == "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This approval request has not been decided.",
+        )
+
+    turn_id = UUID(approval["agent_turn_id"])
+
+    with get_turn_lock(turn_id):
+        turn = execution_service.turn_service.get_turn(turn_id)
+
+        if turn is None:
+            raise HTTPException(
+                status_code=404,
+                detail="The associated agent turn was not found.",
+            )
+
+        # A retry after successful completion must not execute again.
+        if turn["status"] == "completed":
+            return _completed_result(turn)
+
+        try:
+            return execution_service.resume_after_approval(
+                approval_id
+            )
+
+        except (
+            AgentExecutionError,
+            AgentTurnNotFoundError,
+            InvalidAgentTurnStateError,
+        ) as error:
+            logger.exception(
+                "Could not resume approval %s",
+                approval_id,
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "The decision was saved, but the assistant "
+                    "could not resume execution. Retry the resume request."
+                ),
+            ) from error
+
+
+@router.get(
+    "/pending",
+    response_model=list[ApprovalResponse],
+)
+def list_pending_approvals(
+    service: ApprovalService = Depends(
+        get_approval_service
+    ),
+):
+    try:
+        return service.list_pending()
+
+    except Exception as error:
+        logger.exception("Could not list pending approvals.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not load pending approvals.",
+        ) from error
+
+
+@router.post(
+    "/{approval_id}/decision",
+    response_model=ApprovalDecisionResponse,
+)
+def decide_approval(
+    approval_id: UUID,
+    request: ApprovalDecisionRequest,
+    execution_service: AgentExecutionService = Depends(
+        get_agent_execution_service
+    ),
+    approval_service_instance: ApprovalService = Depends(
+        get_approval_service
+    ),
+):
+    existing = approval_service_instance.get_approval(
+        approval_id
+    )
+
+    if existing is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval request not found.",
+        )
+
+    turn_id = UUID(existing["agent_turn_id"])
+
+    with get_turn_lock(turn_id):
+        try:
+            approval = execution_service.decide_approval(
+                approval_id=approval_id,
+                decision=request.decision,
+            )
+
+        except ApprovalAlreadyDecidedError as error:
+            # Permit retries of the same decision.
+            approval = approval_service_instance.get_approval(
+                approval_id
+            )
+
+            if approval is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Approval request not found.",
+                ) from error
+
+            if approval["decision"] != request.decision:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This approval request has already received "
+                        "a different decision."
+                    ),
+                ) from error
+
+        except ApprovalNotFoundError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Approval request not found.",
+            ) from error
+
+        except (
+            InvalidApprovalStateError,
+            InvalidAgentTurnStateError,
+        ) as error:
+            raise HTTPException(
+                status_code=409,
+                detail="The approval request cannot be decided.",
+            ) from error
+
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail=str(error),
+            ) from error
+
+        except Exception as error:
+            logger.exception(
+                "Could not save approval decision %s",
+                approval_id,
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Could not save the approval decision.",
+            ) from error
+
+        # The decision is committed before execution resumes.
+        result = _resume_approval(
+            approval_id=approval_id,
+            execution_service=execution_service,
+            approval_service_instance=approval_service_instance,
+        )
+
+    return ApprovalDecisionResponse(
+        approval=approval,
+        turn_id=UUID(result["turn_id"]),
+        status=result["status"],
+        reply=result.get("reply"),
+        next_approval=result.get("approval"),
+    )
+
+
+@router.post(
+    "/{approval_id}/resume",
+    response_model=ApprovalDecisionResponse,
+)
+def resume_approval(
+    approval_id: UUID,
+    execution_service: AgentExecutionService = Depends(
+        get_agent_execution_service
+    ),
+    approval_service_instance: ApprovalService = Depends(
+        get_approval_service
+    ),
+):
+    approval = approval_service_instance.get_approval(
+        approval_id
+    )
+
+    if approval is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval request not found.",
+        )
+
+    result = _resume_approval(
+        approval_id=approval_id,
+        execution_service=execution_service,
+        approval_service_instance=approval_service_instance,
+    )
+
+    return ApprovalDecisionResponse(
+        approval=approval,
+        turn_id=UUID(result["turn_id"]),
+        status=result["status"],
+        reply=result.get("reply"),
+        next_approval=result.get("approval"),
+    )
