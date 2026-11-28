@@ -159,6 +159,7 @@ def list_pending_approvals(
         ) from error
 
 
+
 @router.post(
     "/{approval_id}/decision",
     response_model=ApprovalDecisionResponse,
@@ -187,24 +188,28 @@ def decide_approval(
 
     with get_turn_lock(turn_id):
         try:
-            approval = execution_service.decide_approval(
+            # Record the decision. Do not use this method's
+            # return value as the approval response object.
+            execution_service.decide_approval(
                 approval_id=approval_id,
                 decision=request.decision,
             )
 
         except ApprovalAlreadyDecidedError as error:
             # Permit retries of the same decision.
-            approval = approval_service_instance.get_approval(
-                approval_id
+            current_approval = (
+                approval_service_instance.get_approval(
+                    approval_id
+                )
             )
 
-            if approval is None:
+            if current_approval is None:
                 raise HTTPException(
                     status_code=404,
                     detail="Approval request not found.",
                 ) from error
 
-            if approval["decision"] != request.decision:
+            if current_approval["decision"] != request.decision:
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -244,6 +249,17 @@ def decide_approval(
                 status_code=500,
                 detail="Could not save the approval decision.",
             ) from error
+
+        # Always retrieve the canonical persisted approval record.
+        approval = approval_service_instance.get_approval(
+            approval_id
+        )
+
+        if approval is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Approval request not found.",
+            )
 
         # The decision is committed before execution resumes.
         result = _resume_approval(

@@ -1,5 +1,30 @@
 from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
 from uuid import UUID
+from typing import Any
+
+def normalize_uuid(value: Any) -> UUID:
+    if isinstance(value, UUID):
+        return value
+
+    if isinstance(value, str):
+        unicode_dashes = (
+            "\u2010",  # Hyphen
+            "\u2011",  # Non-breaking hyphen
+            "\u2012",  # Figure dash
+            "\u2013",  # En dash
+            "\u2014",  # Em dash
+            "\u2212",  # Minus sign
+            "\ufe58",
+            "\ufe63",
+            "\uff0d",
+        )
+
+        for dash in unicode_dashes:
+            value = value.replace(dash, "-")
+
+        return UUID(value)
+
+    return value
 
 class CalculatorInput(BaseModel):
     model_config = ConfigDict(
@@ -77,6 +102,11 @@ class GetNoteInput(BaseModel):
         description="The UUID of the note to retrieve.",
     )
 
+    @field_validator("note_id", mode="before")
+    @classmethod
+    def validate_note_id(cls, value):
+        return normalize_uuid(value)
+
 
 class UpdateNoteInput(BaseModel):
     model_config = ConfigDict(
@@ -110,6 +140,11 @@ class UpdateNoteInput(BaseModel):
 
         return self
 
+    @field_validator("note_id", mode="before")
+    @classmethod
+    def validate_note_id(cls, value):
+        return normalize_uuid(value)
+
 
 class DeleteNoteInput(BaseModel):
     model_config = ConfigDict(
@@ -120,6 +155,11 @@ class DeleteNoteInput(BaseModel):
     note_id: UUID = Field(
         description="The UUID of the note to delete.",
     )
+
+    @field_validator("note_id", mode="before")
+    @classmethod
+    def validate_note_id(cls, value):
+        return normalize_uuid(value)
 
 class ListNotesInput(BaseModel):
     model_config = ConfigDict(
