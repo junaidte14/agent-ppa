@@ -1,0 +1,1040 @@
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from uuid import uuid4, UUID
+from unittest.mock import Mock
+
+import pytest
+
+from services.agent_execution_service import (
+    AgentExecutionService,
+    AgentExecutionError,
+    MAX_TOOL_ROUNDS,
+)
+from tools.policy import ToolPolicy
+
+
+class FakeTool:
+    def __init__(
+        self,
+        name,
+        permission="notes:create",
+        requires_approval=False,
+        result="tool result",
+    ):
+        self.name = name
+        self.required_permission = permission
+        self.requires_approval = requires_approval
+        self.result = result
+        self.executions = 0
+        self.last_arguments = None
+
+    def validate_argument_dict(self, arguments):
+        if not isinstance(arguments, dict):
+            raise ValueError("Arguments must be a dictionary.")
+
+        return dict(arguments)
+
+    def serialize_arguments(self, arguments):
+        return dict(arguments)
+
+    def execute_validated(self, arguments):
+        self.executions += 1
+        self.last_arguments = arguments
+        return self.result
+
+
+class FakeLLM:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = 0
+
+    def complete_with_tools(self, messages, tools):
+        self.calls += 1
+
+        if not self.responses:
+            raise RuntimeError("No fake LLM response available.")
+
+        return self.responses.pop(0)
+
+
+class FakeTurnService:
+    def __init__(self):
+        self.turns = {}
+        self.checkpoints = []
+        self.saved_states = []
+        self.next_status = "running"
+
+    def create_turn(self, conversation_id, execution_state):
+        turn_id = uuid4()
+
+        self.turns[str(turn_id)] = {
+            "id": str(turn_id),
+            "conversation_id": str(conversation_id),
+            "status": "running",
+            "execution_state": deepcopy(execution_state),
+        }
+
+        return deepcopy(self.turns[str(turn_id)])
+
+    def get_turn(self, turn_id):
+        return deepcopy(self.turns.get(str(turn_id)))
+
+    def save_checkpoint(
+        self,
+        turn_id,
+        messages,
+        message_keys,
+        execution_state,
+    ):
+        turn = self.turns[str(turn_id)]
+
+        if turn["status"] != "running":
+            raise RuntimeError("Turn is not running.")
+
+        self.checkpoints.append({
+            "turn_id": str(turn_id),
+            "messages": deepcopy(messages),
+            "message_keys": list(message_keys),
+            "execution_state": deepcopy(execution_state),
+        })
+
+        turn["execution_state"] = deepcopy(execution_state)
+
+        return {"turn": deepcopy(turn)}
+
+    def save_execution_state(self, turn_id, execution_state):
+        turn = self.turns[str(turn_id)]
+
+        turn["execution_state"] = deepcopy(execution_state)
+
+        self.saved_states.append(
+            deepcopy(execution_state)
+        )
+
+        return True
+
+    def resume_turn(self, turn_id):
+        turn = self.turns[str(turn_id)]
+
+        if turn["status"] != "ready":
+            raise RuntimeError("Turn is not ready.")
+
+        turn["status"] = "running"
+        return True
+
+    def complete_turn(self, turn_id):
+        self.turns[str(turn_id)]["status"] = "completed"
+        return True
+
+    def fail_turn(self, turn_id):
+        self.turns[str(turn_id)]["status"] = "failed"
+        return True
+
+
+class FakeApprovalService:
+    def __init__(self, turn_service):
+        self.turn_service = turn_service
+        self.approvals = {}
+        self.keys = {}
+
+    def create_approval(
+        self,
+        agent_turn_id,
+        idempotency_key,
+        tool_name,
+        arguments,
+    ):
+        existing_id = self.keys.get(idempotency_key)
+
+        if existing_id is not None:
+            return deepcopy(self.approvals[existing_id])
+
+        approval_id = str(uuid4())
+
+        approval = {
+            "id": approval_id,
+            "agent_turn_id": str(agent_turn_id),
+            "idempotency_key": idempotency_key,
+            "tool_name": tool_name,
+            "arguments": deepcopy(arguments),
+            "decision": "pending",
+        }
+
+        self.approvals[approval_id] = approval
+        self.keys[idempotency_key] = approval_id
+
+        self.turn_service.turns[str(agent_turn_id)]["status"] = (
+            "waiting_for_approval"
+        )
+
+        return deepcopy(approval)
+
+    def get_approval(self, approval_id):
+        return deepcopy(
+            self.approvals.get(str(approval_id))
+        )
+
+    def get_by_idempotency_key(self, idempotency_key):
+        approval_id = self.keys.get(idempotency_key)
+
+        if approval_id is None:
+            return None
+
+        return deepcopy(self.approvals[approval_id])
+
+    def decide_approval(self, approval_id, decision):
+        approval = self.approvals[str(approval_id)]
+
+        if approval["decision"] != "pending":
+            raise RuntimeError("Already decided.")
+
+        approval["decision"] = decision
+
+        turn_id = approval["agent_turn_id"]
+        self.turn_service.turns[turn_id]["status"] = "ready"
+
+        return deepcopy(approval)
+
+
+class FakeIdempotencyService:
+    def __init__(self):
+        self.operations = {}
+        self.executions_claimed = []
+        self.finish_results = True
+
+    def lookup(
+        self,
+        idempotency_key,
+        tool_name=None,
+        arguments=None,
+    ):
+        operation = self.operations.get(idempotency_key)
+
+        if operation is None:
+            return None
+
+        if (
+            operation["tool_name"] != tool_name
+            or operation["arguments"] != arguments
+        ):
+            return {"status": "conflict"}
+
+        return {
+            "status": operation["status"],
+            "result": operation.get("result"),
+        }
+
+    def claim(
+        self,
+        idempotency_key,
+        tool_name,
+        arguments,
+        lease_duration_seconds=60,
+    ):
+        existing = self.operations.get(idempotency_key)
+
+        if existing is not None:
+            return {"status": existing["status"]}
+
+        token = str(uuid4())
+
+        self.operations[idempotency_key] = {
+            "tool_name": tool_name,
+            "arguments": deepcopy(arguments),
+            "status": "in_progress",
+            "lease_token": token,
+        }
+
+        self.executions_claimed.append(idempotency_key)
+
+        return {
+            "status": "new",
+            "lease_token": token,
+        }
+
+    def finish(
+        self,
+        idempotency_key,
+        lease_token,
+        result,
+        status="completed",
+    ):
+        if not self.finish_results:
+            return False
+
+        operation = self.operations[idempotency_key]
+
+        if operation["lease_token"] != lease_token:
+            return False
+
+        operation["status"] = status
+        operation["result"] = result
+
+        return True
+
+
+def make_service(
+    responses,
+    tools,
+    allowed_permissions=None,
+):
+    conversation_id = uuid4()
+
+    llm = FakeLLM(responses)
+    turn_service = FakeTurnService()
+
+    approval = FakeApprovalService(turn_service)
+    idempotency = FakeIdempotencyService()
+
+    permissions = (
+        allowed_permissions
+        if allowed_permissions is not None
+        else {
+            tool.required_permission
+            for tool in tools.values()
+        }
+    )
+
+    service = AgentExecutionService(
+        llm=llm,
+        turn_service=turn_service,
+        approval_service_instance=approval,
+        conversation_service_instance=Mock(),
+        idempotency_service_instance=idempotency,
+        tool_registry=tools,
+        tool_definitions=[],
+        policy=ToolPolicy(
+            allowed_permissions=frozenset(permissions)
+        ),
+        system_prompt="Test system prompt",
+    )
+
+    return (
+        service,
+        conversation_id,
+        llm,
+        turn_service,
+        approval,
+        idempotency,
+    )
+
+
+def tool_call(
+    call_id,
+    tool_name,
+    arguments=None,
+):
+    if arguments is None:
+        arguments = {"note_id": str(uuid4())}
+
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "arguments": json.dumps(arguments),
+        },
+    }
+
+
+def assistant_with_tools(*calls):
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": list(calls),
+    }
+
+
+def assistant_reply(content="Finished"):
+    return {
+        "role": "assistant",
+        "content": content,
+    }
+
+
+# ---------------------------------------------------------
+# Normal execution
+# ---------------------------------------------------------
+
+def test_start_turn_executes_normal_tool_and_completes():
+    tool = FakeTool(
+        name="notes:create",
+        permission="notes:create",
+        result="Note created.",
+    )
+
+    llm = [
+        assistant_with_tools(
+            tool_call(
+                "call_create_1",
+                "notes:create",
+                {"title": "Test"},
+            )
+        ),
+        assistant_reply("Your note was created."),
+    ]
+
+    (
+        service,
+        conversation_id,
+        fake_llm,
+        turns,
+        approvals,
+        idempotency,
+    ) = make_service(
+        llm,
+        {"notes:create": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Create a note.",
+    )
+
+    assert result["status"] == "completed"
+    assert result["reply"] == "Your note was created."
+    assert tool.executions == 1
+
+    assert (
+        idempotency.operations["call_create_1"]["status"]
+        == "completed"
+    )
+
+    turn = turns.get_turn(
+        result["turn_id"]
+    )
+
+    assert turn["status"] == "completed"
+
+
+def test_tool_execution_uses_original_tool_call_id():
+    tool = FakeTool("notes:create")
+
+    responses = [
+        assistant_with_tools(
+            tool_call("original_call_id", "notes:create")
+        ),
+        assistant_reply(),
+    ]
+
+    service, conversation_id, _, _, _, idempotency = (
+        make_service(
+            responses,
+            {"notes:create": tool},
+        )
+    )
+
+    service.start_turn(conversation_id, "Create note")
+
+    assert "original_call_id" in idempotency.operations
+    assert idempotency.executions_claimed == [
+        "original_call_id"
+    ]
+
+
+# ---------------------------------------------------------
+# Approval-required tools
+# ---------------------------------------------------------
+
+def test_approval_required_tool_pauses_without_execution_or_claim():
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    responses = [
+        assistant_with_tools(
+            tool_call("call_delete_1", "notes:delete")
+        )
+    ]
+
+    (
+        service,
+        conversation_id,
+        _,
+        turns,
+        approvals,
+        idempotency,
+    ) = make_service(
+        responses,
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete this note.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    approval = result["approval"]
+
+    assert approval["decision"] == "pending"
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+    turn = turns.get_turn(result["turn_id"])
+
+    assert turn["status"] == "waiting_for_approval"
+
+    pending = turn["execution_state"]["pending_approval"]
+
+    assert pending["approval_id"] == approval["id"]
+    assert pending["tool_call_id"] == "call_delete_1"
+
+
+def test_approval_creation_is_idempotent():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, turns, approvals, _ = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call("call_delete_2", "notes:delete")
+                )
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    turn_id = result["turn_id"]
+    turn = turns.get_turn(turn_id)
+
+    first = service._ensure_approval_request(
+        UUID(turn_id),
+        turn["execution_state"],
+    )
+
+    second = service._ensure_approval_request(
+        UUID(turn_id),
+        turn["execution_state"],
+    )
+
+    assert first["approval"]["id"] == second["approval"]["id"]
+    assert len(approvals.approvals) == 1
+
+
+def test_approval_decision_is_persisted_separately():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_delete_3", "notes:delete")
+            )
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    decision = service.decide_approval(
+        UUID(result["approval"]["id"]),
+        "rejected",
+    )
+
+    assert decision["status"] == "decision_recorded"
+    assert decision["approval"]["decision"] == "rejected"
+
+    # Decision recording does not itself execute the tool.
+    assert tool.executions == 0
+
+
+def test_rejected_approval_never_claims_or_executes_tool():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, turns, _, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call("call_delete_4", "notes:delete")
+                ),
+                assistant_reply("The deletion was rejected."),
+            ],
+            {"notes:delete": tool},
+        )
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "rejected",
+    )
+
+    resumed = service.resume_after_approval(
+        approval_id
+    )
+
+    assert resumed["status"] == "completed"
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+    turn = turns.get_turn(result["turn_id"])
+
+    assert turn["status"] == "completed"
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert len(tool_results) == 1
+    assert "rejected" in tool_results[0]["content"].lower()
+
+
+def test_approved_tool_executes_after_decision():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Note deleted.",
+    )
+
+    service, conversation_id, _, _, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    "call_delete_5",
+                    "notes:delete",
+                    {"note_id": str(uuid4())},
+                )
+            ),
+            assistant_reply("The note was deleted."),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    resumed = service.resume_after_approval(
+        approval_id
+    )
+
+    assert resumed["status"] == "completed"
+    assert tool.executions == 1
+
+    assert idempotency.executions_claimed == [
+        "call_delete_5"
+    ]
+
+
+# ---------------------------------------------------------
+# Multiple tool calls
+# ---------------------------------------------------------
+
+def test_multiple_tool_calls_resume_in_original_order():
+    first = FakeTool(
+        "notes:create",
+        permission="notes:create",
+        result="Created",
+    )
+
+    second = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Deleted",
+    )
+
+    third = FakeTool(
+        "notes:update",
+        permission="notes:update",
+        result="Updated",
+    )
+
+    responses = [
+        assistant_with_tools(
+            tool_call(
+                "call_1",
+                "notes:create",
+                {"title": "A"},
+            ),
+            tool_call(
+                "call_2",
+                "notes:delete",
+                {"note_id": str(uuid4())},
+            ),
+            tool_call(
+                "call_3",
+                "notes:update",
+                {"title": "B"},
+            ),
+        ),
+        assistant_reply("All operations processed."),
+    ]
+
+    service, conversation_id, _, turns, _, _ = make_service(
+        responses,
+        {
+            "notes:create": first,
+            "notes:delete": second,
+            "notes:update": third,
+        },
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Create, delete and update.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    assert first.executions == 1
+    assert second.executions == 0
+    assert third.executions == 0
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    resumed = service.resume_after_approval(
+        approval_id
+    )
+
+    assert resumed["status"] == "completed"
+
+    assert first.executions == 1
+    assert second.executions == 1
+    assert third.executions == 1
+
+    turn = turns.get_turn(result["turn_id"])
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert [
+        message["tool_call_id"]
+        for message in tool_results
+    ] == ["call_1", "call_2", "call_3"]
+
+
+# ---------------------------------------------------------
+# Authorization and validation
+# ---------------------------------------------------------
+
+def test_unauthorized_tool_is_not_executed():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+    )
+
+    service, conversation_id, _, _, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_unauthorized", "notes:delete")
+            ),
+            assistant_reply(),
+        ],
+        {"notes:delete": tool},
+        allowed_permissions={"notes:create"},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+
+def test_invalid_arguments_do_not_claim_or_execute():
+    tool = FakeTool("notes:create")
+
+    service, conversation_id, _, _, _, idempotency = make_service(
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_invalid",
+                        "type": "function",
+                        "function": {
+                            "name": "notes:create",
+                            "arguments": "not-json",
+                        },
+                    }
+                ],
+            },
+            assistant_reply(),
+        ],
+        {"notes:create": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Create note",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 0
+    assert idempotency.executions_claimed == []
+
+
+# ---------------------------------------------------------
+# Idempotency and uncertainty
+# ---------------------------------------------------------
+
+def test_completed_operation_is_not_executed_again():
+    tool = FakeTool("notes:create")
+
+    service, conversation_id, _, _, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_duplicate", "notes:create")
+            ),
+            assistant_reply(),
+        ],
+        {"notes:create": tool},
+    )
+
+    idempotency.operations["call_duplicate"] = {
+        "tool_name": "notes:create",
+        "arguments": {"note_id": str(uuid4())},
+        "status": "completed",
+        "result": "Previously completed.",
+    }
+
+    result = service.start_turn(
+        conversation_id,
+        "Create note",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 0
+
+
+def test_finalization_failure_does_not_retry_tool():
+    tool = FakeTool("notes:create")
+
+    service, conversation_id, _, turns, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_uncertain", "notes:create")
+            ),
+            assistant_reply(),
+        ],
+        {"notes:create": tool},
+    )
+
+    idempotency.finish_results = False
+
+    result = service.start_turn(
+        conversation_id,
+        "Create note",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 1
+
+    turn = turns.get_turn(result["turn_id"])
+
+    tool_results = [
+        message
+        for message in turn["execution_state"]["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    assert len(tool_results) == 1
+    assert "recovery" in tool_results[0]["content"].lower()
+
+
+# ---------------------------------------------------------
+# Recovery
+# ---------------------------------------------------------
+
+def test_recover_waiting_turn_returns_existing_approval():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_recover", "notes:delete")
+            )
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    recovered = service.recover_turn(
+        UUID(result["turn_id"])
+    )
+
+    assert recovered["status"] == "approval_required"
+    assert (
+        recovered["approval"]["id"]
+        == result["approval"]["id"]
+    )
+
+    assert tool.executions == 0
+
+
+def test_recover_ready_turn_resumes_decided_approval():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+        result="Deleted",
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_recover_ready", "notes:delete")
+            ),
+            assistant_reply("Done."),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+
+    service.decide_approval(
+        approval_id,
+        "approved",
+    )
+
+    recovered = service.recover_turn(
+        UUID(result["turn_id"])
+    )
+
+    assert recovered["status"] == "completed"
+    assert tool.executions == 1
+
+
+# ---------------------------------------------------------
+# Approval safety checks
+# ---------------------------------------------------------
+
+def test_resume_rejects_mismatched_approval_tool():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, approvals, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_mismatch", "notes:delete")
+            )
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    approval_id = result["approval"]["id"]
+
+    approvals.approvals[approval_id]["tool_name"] = (
+        "notes:create"
+    )
+
+    service.decide_approval(
+        UUID(approval_id),
+        "approved",
+    )
+
+    with pytest.raises(AgentExecutionError):
+        service.resume_after_approval(
+            UUID(approval_id)
+        )
+
+    assert tool.executions == 0
+
+
+def test_resume_rejects_pending_approval():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_still_pending", "notes:delete")
+            )
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete note",
+    )
+
+    with pytest.raises(AgentExecutionError):
+        service.resume_after_approval(
+            UUID(result["approval"]["id"])
+        )
+
+    assert tool.executions == 0
+
+
+def test_maximum_tool_round_constant_is_five():
+    assert MAX_TOOL_ROUNDS == 5

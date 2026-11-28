@@ -1,0 +1,1101 @@
+
+import json
+import hashlib
+from typing import Any
+from uuid import UUID
+
+from llm_interface import LLMClient
+from prompts import SYSTEM_PROMPT
+
+from tools.base import Tool
+from tools.policy import DEFAULT_TOOL_POLICY, ToolPolicy
+from tools.registry import TOOL_REGISTRY, TOOL_DEFINITIONS
+
+from services.agent_turn_service import (
+    AgentTurnService,
+    AgentTurnNotFoundError,
+    InvalidAgentTurnStateError,
+    agent_turn_service,
+)
+from services.approval_service import (
+    ApprovalService,
+    ApprovalNotFoundError,
+    ApprovalAlreadyDecidedError,
+    approval_service,
+)
+from services.conversation_service import (
+    ConversationService,
+    conversation_service,
+)
+from services.idempotency_service import (
+    IdempotencyService,
+    idempotency_service,
+)
+
+
+MAX_TOOL_ROUNDS = 5
+LEASE_DURATION_SECONDS = 60
+
+
+class AgentExecutionError(Exception):
+    pass
+
+
+class ToolExecutionUncertainError(AgentExecutionError):
+    pass
+
+
+class InvalidToolCallError(AgentExecutionError):
+    pass
+
+
+class AgentExecutionService:
+    """
+    Browser-oriented agent execution service.
+
+    Responsibilities:
+    - Persist agent turns and execution checkpoints.
+    - Execute authorized tools.
+    - Persist and resume human approval requests.
+    - Preserve multi-tool execution state.
+    - Recover interrupted execution.
+
+    This service deliberately does not use the synchronous CLI
+    approval callback or tools.registry.execute_tool().
+    """
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        turn_service: AgentTurnService = agent_turn_service,
+        approval_service_instance: ApprovalService = approval_service,
+        conversation_service_instance: ConversationService = conversation_service,
+        idempotency_service_instance: IdempotencyService = idempotency_service,
+        tool_registry: dict[str, Tool] | None = None,
+        tool_definitions: list[dict[str, Any]] | None = None,
+        policy: ToolPolicy = DEFAULT_TOOL_POLICY,
+        system_prompt: str = SYSTEM_PROMPT,
+    ):
+        self.llm = llm
+        self.turn_service = turn_service
+        self.approval_service = approval_service_instance
+        self.conversation_service = conversation_service_instance
+        self.idempotency_service = idempotency_service_instance
+
+        self.tool_registry = tool_registry or TOOL_REGISTRY
+        self.tool_definitions = (
+            tool_definitions
+            if tool_definitions is not None
+            else TOOL_DEFINITIONS
+        )
+
+        self.policy = policy
+        self.system_prompt = system_prompt
+
+    # ---------------------------------------------------------
+    # State helpers
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def _initial_state() -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "messages": [],
+            "round_number": 0,
+            "tool_calls": [],
+            "current_tool_index": 0,
+            "pending_approval": None,
+        }
+
+    @staticmethod
+    def _message_key(prefix: str, value: str) -> str:
+        """
+        Generate a deterministic, bounded message persistence key.
+
+        Hashing avoids PostgreSQL's 255-character message-key limit
+        when an external tool-call ID is unusually long.
+        """
+        digest = hashlib.sha256(
+            value.encode("utf-8")
+        ).hexdigest()
+
+        return f"{prefix}:{digest}"
+
+    @staticmethod
+    def _normalize_json(value: Any) -> Any:
+        try:
+            return json.loads(
+                json.dumps(value, allow_nan=False)
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Value must contain JSON-serializable data."
+            ) from exc
+
+    @staticmethod
+    def _tool_call_parts(
+        tool_call: dict[str, Any],
+    ) -> tuple[str, str, str]:
+        if not isinstance(tool_call, dict):
+            raise InvalidToolCallError(
+                "Tool call must be a dictionary."
+            )
+
+        call_id = tool_call.get("id")
+        function = tool_call.get("function")
+
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise InvalidToolCallError(
+                "Tool call must contain a valid ID."
+            )
+
+        if len(call_id) > 255:
+            raise InvalidToolCallError(
+                "Tool call ID cannot exceed 255 characters."
+            )
+
+        if not isinstance(function, dict):
+            raise InvalidToolCallError(
+                "Tool call must contain a function object."
+            )
+
+        tool_name = function.get("name")
+        arguments_json = function.get("arguments")
+
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise InvalidToolCallError(
+                "Tool call must contain a valid function name."
+            )
+
+        if not isinstance(arguments_json, str):
+            raise InvalidToolCallError(
+                "Tool arguments must be a JSON string."
+            )
+
+        return call_id, tool_name, arguments_json
+
+    def _save_state(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+    ) -> None:
+        saved = self.turn_service.save_execution_state(
+            turn_id=turn_id,
+            execution_state=state,
+        )
+
+        if not saved:
+            raise AgentExecutionError(
+                "Could not persist agent execution state."
+            )
+
+    def _checkpoint(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+        messages_to_persist: list[dict[str, Any]],
+        message_keys: list[str],
+    ) -> None:
+        if messages_to_persist:
+            self.turn_service.save_checkpoint(
+                turn_id=turn_id,
+                messages=messages_to_persist,
+                message_keys=message_keys,
+                execution_state=state,
+            )
+        else:
+            self._save_state(turn_id, state)
+
+    def _append_context_message(
+        self,
+        state: dict[str, Any],
+        message: dict[str, Any],
+    ) -> None:
+        state["messages"].append(
+            self._normalize_json(message)
+        )
+
+    def _build_messages(
+        self,
+        state: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "system",
+                "content": self.system_prompt,
+            },
+            *state["messages"],
+        ]
+
+    # ---------------------------------------------------------
+    # Turn creation
+    # ---------------------------------------------------------
+
+    def start_turn(
+        self,
+        conversation_id: UUID,
+        user_message: str,
+    ) -> dict[str, Any]:
+        if not isinstance(user_message, str) or not user_message.strip():
+            raise ValueError(
+                "User message must be a non-empty string."
+            )
+
+        state = self._initial_state()
+
+        user_message_data = {
+            "role": "user",
+            "content": user_message,
+        }
+
+        state["messages"].append(user_message_data)
+
+        turn = self.turn_service.create_turn(
+            conversation_id=conversation_id,
+            execution_state=state,
+        )
+
+        turn_id = UUID(turn["id"])
+
+        try:
+            self._checkpoint(
+                turn_id=turn_id,
+                state=state,
+                messages_to_persist=[user_message_data],
+                message_keys=["user:first"],
+            )
+
+            return self._drive_turn(
+                turn_id=turn_id,
+                state=state,
+            )
+
+        except Exception:
+            # Do not overwrite a turn already waiting for approval.
+            current_turn = self.turn_service.get_turn(turn_id)
+
+            if (
+                current_turn is not None
+                and current_turn["status"] == "running"
+            ):
+                self.turn_service.fail_turn(turn_id)
+
+            raise
+
+    # ---------------------------------------------------------
+    # LLM execution loop
+    # ---------------------------------------------------------
+
+    def _drive_turn(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        while state["round_number"] < MAX_TOOL_ROUNDS:
+
+            # Recover an interrupted approval creation before
+            # requesting another LLM response.
+            pending = state.get("pending_approval")
+
+            if pending is not None:
+                return self._ensure_approval_request(
+                    turn_id,
+                    state,
+                )
+
+            response = self.llm.complete_with_tools(
+                messages=self._build_messages(state),
+                tools=self.tool_definitions,
+            )
+
+            if not isinstance(response, dict):
+                raise AgentExecutionError(
+                    "LLM returned an invalid response."
+                )
+
+            assistant_message = self._normalize_json(response)
+
+            if assistant_message.get("role") != "assistant":
+                raise AgentExecutionError(
+                    "LLM response must have the assistant role."
+                )
+
+            tool_calls = assistant_message.get("tool_calls") or []
+
+            if not isinstance(tool_calls, list):
+                raise AgentExecutionError(
+                    "LLM tool_calls must be a list."
+                )
+
+            self._append_context_message(
+                state,
+                assistant_message,
+            )
+
+            round_number = state["round_number"]
+
+            if not tool_calls:
+                self._checkpoint(
+                    turn_id=turn_id,
+                    state=state,
+                    messages_to_persist=[assistant_message],
+                    message_keys=[
+                        f"assistant:round:{round_number}"
+                    ],
+                )
+
+                self.turn_service.complete_turn(turn_id)
+
+                return {
+                    "status": "completed",
+                    "turn_id": str(turn_id),
+                    "reply": assistant_message.get("content") or "",
+                }
+
+            state["tool_calls"] = tool_calls
+            state["current_tool_index"] = 0
+
+            self._checkpoint(
+                turn_id=turn_id,
+                state=state,
+                messages_to_persist=[assistant_message],
+                message_keys=[
+                    f"assistant:round:{round_number}"
+                ],
+            )
+
+            result = self._process_tool_calls(
+                turn_id,
+                state,
+            )
+
+            if result is not None:
+                return result
+
+            state["round_number"] += 1
+            state["tool_calls"] = []
+            state["current_tool_index"] = 0
+
+            self._save_state(turn_id, state)
+
+        self.turn_service.complete_turn(turn_id)
+
+        return {
+            "status": "completed",
+            "turn_id": str(turn_id),
+            "reply": (
+                "Maximum tool execution rounds reached. "
+                "Please provide another instruction."
+            ),
+        }
+
+    # ---------------------------------------------------------
+    # Tool authorization and validation
+    # ---------------------------------------------------------
+
+    def _prepare_tool(
+        self,
+        tool_name: str,
+        arguments_json: str,
+    ) -> tuple[Tool | None, dict[str, Any] | None, dict[str, Any] | None]:
+        tool = self.tool_registry.get(tool_name)
+
+        if tool is None:
+            return None, None, {
+                "error": f"Unknown tool: {tool_name}"
+            }
+
+        # Authorization happens before argument validation.
+        if not self.policy.is_allowed(tool.required_permission):
+            return None, None, {
+                "error": (
+                    f"Permission denied: {tool.required_permission}"
+                )
+            }
+
+        try:
+            raw_arguments = json.loads(arguments_json)
+
+            if not isinstance(raw_arguments, dict):
+                raise ValueError(
+                    "Tool arguments must be a JSON object."
+                )
+
+            native_arguments = tool.validate_argument_dict(
+                raw_arguments
+            )
+
+            json_arguments = tool.serialize_arguments(
+                native_arguments
+            )
+
+            return (
+                tool,
+                native_arguments,
+                json_arguments,
+            )
+
+        except Exception as exc:
+            return None, None, {
+                "error": f"Invalid tool arguments: {str(exc)}"
+            }
+
+    # ---------------------------------------------------------
+    # Tool-call processing
+    # ---------------------------------------------------------
+
+    def _process_tool_calls(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+    ) -> dict[str, Any] | None:
+
+        while state["current_tool_index"] < len(state["tool_calls"]):
+
+            index = state["current_tool_index"]
+            tool_call = state["tool_calls"][index]
+
+            call_id, tool_name, arguments_json = (
+                self._tool_call_parts(tool_call)
+            )
+
+            tool, native_arguments, json_arguments = (
+                self._prepare_tool(
+                    tool_name,
+                    arguments_json,
+                )
+            )
+
+            if tool is None:
+                result = self._tool_error(
+                    call_id,
+                    tool_name,
+                    json_arguments if json_arguments is not None else {},
+                )
+
+                result["content"] = json_arguments["error"]
+
+                self._append_tool_result(
+                    turn_id,
+                    state,
+                    result,
+                )
+                continue
+
+            if tool.requires_approval:
+                self._create_approval_intent(
+                    turn_id=turn_id,
+                    state=state,
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments=json_arguments,
+                )
+
+                return self._ensure_approval_request(
+                    turn_id,
+                    state,
+                )
+
+            result = self._execute_idempotent_tool(
+                call_id=call_id,
+                tool=tool,
+                native_arguments=native_arguments,
+                json_arguments=json_arguments,
+            )
+
+            self._append_tool_result(
+                turn_id,
+                state,
+                result,
+            )
+
+        return None
+
+    @staticmethod
+    def _tool_error(
+        call_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": tool_name,
+            "content": "",
+        }
+
+    # ---------------------------------------------------------
+    # Idempotent tool execution
+    # ---------------------------------------------------------
+
+    def _execute_idempotent_tool(
+        self,
+        call_id: str,
+        tool: Tool,
+        native_arguments: dict[str, Any],
+        json_arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        existing = self.idempotency_service.lookup(
+            idempotency_key=call_id,
+            tool_name=tool.name,
+            arguments=json_arguments,
+        )
+
+        if existing is not None:
+            return self._existing_operation_result(
+                call_id,
+                tool.name,
+                existing,
+            )
+
+        claim = self.idempotency_service.claim(
+            idempotency_key=call_id,
+            tool_name=tool.name,
+            arguments=json_arguments,
+            lease_duration_seconds=LEASE_DURATION_SECONDS,
+        )
+
+        if claim.get("status") != "new":
+            return self._existing_operation_result(
+                call_id,
+                tool.name,
+                claim,
+            )
+
+        lease_token = claim.get("lease_token")
+
+        if not lease_token:
+            return self._tool_error_result(
+                call_id,
+                tool.name,
+                "Tool execution was not claimed successfully.",
+            )
+
+        try:
+            result = tool.execute_validated(
+                native_arguments
+            )
+
+            if not isinstance(result, str):
+                raise TypeError(
+                    "Tool execution must return a string."
+                )
+
+        except Exception as exc:
+            error_result = (
+                f"Tool execution failed: {str(exc)}"
+            )
+
+            try:
+                finalized = self.idempotency_service.finish(
+                    idempotency_key=call_id,
+                    lease_token=lease_token,
+                    result=error_result,
+                    status="failed",
+                )
+            except Exception:
+                finalized = False
+
+            if not finalized:
+                return self._tool_error_result(
+                    call_id,
+                    tool.name,
+                    (
+                        "Tool execution failed and its final state "
+                        "could not be persisted. Manual recovery "
+                        "may be required."
+                    ),
+                )
+
+            return self._tool_error_result(
+                call_id,
+                tool.name,
+                error_result,
+            )
+
+        try:
+            finalized = self.idempotency_service.finish(
+                idempotency_key=call_id,
+                lease_token=lease_token,
+                result=result,
+                status="completed",
+            )
+        except Exception:
+            finalized = False
+
+        if not finalized:
+            # The tool may already have performed an external action.
+            # Never retry automatically in this situation.
+            return self._tool_error_result(
+                call_id,
+                tool.name,
+                (
+                    "Tool execution may have succeeded, but its "
+                    "completion could not be persisted. The operation "
+                    "requires recovery before it can be retried."
+                ),
+            )
+
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": tool.name,
+            "content": result,
+        }
+
+    def _existing_operation_result(
+        self,
+        call_id: str,
+        tool_name: str,
+        existing: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        status = existing.get("status")
+        result = existing.get("result")
+
+        if status == "completed":
+            return {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": tool_name,
+                "content": (
+                    result if isinstance(result, str)
+                    else json.dumps(result)
+                ),
+            }
+
+        messages = {
+            "in_progress": (
+                "This tool operation is already in progress."
+            ),
+            "failed": (
+                result if isinstance(result, str)
+                else "A previous execution of this tool failed."
+            ),
+            "recovery_required": (
+                "This operation requires manual recovery before "
+                "it can be executed again."
+            ),
+            "cancelled": (
+                "This tool operation was cancelled."
+            ),
+            "conflict": (
+                "The idempotency key conflicts with a different "
+                "tool operation."
+            ),
+        }
+
+        return self._tool_error_result(
+            call_id,
+            tool_name,
+            messages.get(
+                status,
+                f"Tool operation has unexpected status: {status}",
+            ),
+        )
+
+    @staticmethod
+    def _tool_error_result(
+        call_id: str,
+        tool_name: str,
+        message: str,
+    ) -> dict[str, Any]:
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": tool_name,
+            "content": message,
+        }
+
+    # ---------------------------------------------------------
+    # Approval creation and crash recovery
+    # ---------------------------------------------------------
+
+    def _create_approval_intent(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+        call_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> None:
+        state["pending_approval"] = {
+            "approval_id": None,
+            "tool_call_id": call_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "approval_creation_pending": True,
+        }
+
+        # Persist the intent before creating the approval.
+        # A crash here is recoverable using the same call ID.
+        self._save_state(
+            turn_id,
+            state,
+        )
+
+    def _ensure_approval_request(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        pending = state.get("pending_approval")
+
+        if pending is None:
+            raise AgentExecutionError(
+                "Execution state does not contain a pending approval."
+            )
+
+        call_id = pending["tool_call_id"]
+        tool_name = pending["tool_name"]
+        arguments = pending["arguments"]
+
+        approval = self.approval_service.create_approval(
+            agent_turn_id=turn_id,
+            idempotency_key=call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+        )
+
+        pending["approval_id"] = approval["id"]
+        pending["approval_creation_pending"] = False
+
+        # This update is permitted while the turn is waiting for approval.
+        self._save_state(
+            turn_id,
+            state,
+        )
+
+        return {
+            "status": "approval_required",
+            "turn_id": str(turn_id),
+            "approval": approval,
+        }
+
+    # ---------------------------------------------------------
+    # Approval decisions
+    # ---------------------------------------------------------
+
+    def decide_approval(
+        self,
+        approval_id: UUID,
+        decision: str,
+    ) -> dict[str, Any]:
+        """
+        Persist the human decision.
+
+        Execution is intentionally separate. The frontend can call
+        resume_after_approval after receiving this successful result.
+        """
+        approval = self.approval_service.decide_approval(
+            approval_id=approval_id,
+            decision=decision,
+        )
+
+        return {
+            "status": "decision_recorded",
+            "approval": approval,
+        }
+
+    def resume_after_approval(
+        self,
+        approval_id: UUID,
+    ) -> dict[str, Any]:
+
+        approval = self.approval_service.get_approval(
+            approval_id
+        )
+
+        if approval is None:
+            raise ApprovalNotFoundError(
+                "Approval request does not exist."
+            )
+
+        if approval["decision"] == "pending":
+            raise AgentExecutionError(
+                "Approval is still pending."
+            )
+
+        turn_id = UUID(approval["agent_turn_id"])
+
+        turn = self.turn_service.get_turn(turn_id)
+
+        if turn is None:
+            raise AgentTurnNotFoundError(
+                "The associated agent turn does not exist."
+            )
+
+        if turn["status"] == "ready":
+            self.turn_service.resume_turn(turn_id)
+
+        elif turn["status"] != "running":
+            raise InvalidAgentTurnStateError(
+                f"Cannot resume a turn in state {turn['status']}."
+            )
+
+        state = turn["execution_state"]
+        pending = state.get("pending_approval")
+
+        if pending is None:
+            raise AgentExecutionError(
+                "The agent turn has no pending approval state."
+            )
+
+        if pending["approval_id"] not in (None, str(approval_id)):
+            raise AgentExecutionError(
+                "The pending approval does not match this request."
+            )
+
+        if pending["tool_call_id"] != approval["idempotency_key"]:
+            raise AgentExecutionError(
+                "Approval idempotency key does not match the tool call."
+            )
+
+        if pending["tool_name"] != approval["tool_name"]:
+            raise AgentExecutionError(
+                "Approval tool name does not match the pending tool call."
+            )
+
+        if pending["arguments"] != approval["arguments"]:
+            raise AgentExecutionError(
+                "Approval arguments do not match the stored tool call."
+            )
+
+        call_id = pending["tool_call_id"]
+        tool_name = pending["tool_name"]
+
+        if approval["decision"] == "approved":
+            tool = self.tool_registry.get(tool_name)
+
+            if tool is None:
+                result = self._tool_error_result(
+                    call_id,
+                    tool_name,
+                    "The approved tool is no longer registered.",
+                )
+
+            elif not tool.requires_approval:
+                result = self._tool_error_result(
+                    call_id,
+                    tool_name,
+                    "The tool approval requirement has changed.",
+                )
+
+            elif not self.policy.is_allowed(tool.required_permission):
+                result = self._tool_error_result(
+                    call_id,
+                    tool_name,
+                    "Permission denied when resuming approved tool.",
+                )
+
+            else:
+                # Revalidate persisted arguments. Never accept arguments
+                # supplied by the frontend during approval.
+                try:
+                    native_arguments = tool.validate_argument_dict(
+                        approval["arguments"]
+                    )
+
+                    json_arguments = tool.serialize_arguments(
+                        native_arguments
+                    )
+
+                    result = self._execute_idempotent_tool(
+                        call_id=call_id,
+                        tool=tool,
+                        native_arguments=native_arguments,
+                        json_arguments=json_arguments,
+                    )
+
+                except Exception as exc:
+                    result = self._tool_error_result(
+                        call_id,
+                        tool_name,
+                        f"Approved tool could not be executed: {str(exc)}",
+                    )
+
+        else:
+            # Rejection never claims or executes the operation.
+            result = self._tool_error_result(
+                call_id,
+                tool_name,
+                "The user rejected this tool execution.",
+            )
+
+        state["pending_approval"] = None
+
+        self._append_tool_result(
+            turn_id,
+            state,
+            result,
+        )
+
+        continuation = self._process_tool_calls(
+            turn_id,
+            state,
+        )
+
+        if continuation is not None:
+            return continuation
+
+        state["round_number"] += 1
+        state["tool_calls"] = []
+        state["current_tool_index"] = 0
+
+        self._save_state(
+            turn_id,
+            state,
+        )
+
+        return self._drive_turn(
+            turn_id,
+            state,
+        )
+
+    # ---------------------------------------------------------
+    # Tool result persistence
+    # ---------------------------------------------------------
+
+    def _append_tool_result(
+        self,
+        turn_id: UUID,
+        state: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+
+        call_id = result["tool_call_id"]
+
+        self._append_context_message(
+            state,
+            result,
+        )
+
+        state["current_tool_index"] += 1
+
+        self._checkpoint(
+            turn_id=turn_id,
+            state=state,
+            messages_to_persist=[result],
+            message_keys=[
+                self._message_key("tool-result", call_id)
+            ],
+        )
+
+    # ---------------------------------------------------------
+    # Recovery entry point
+    # ---------------------------------------------------------
+
+    def recover_turn(
+        self,
+        turn_id: UUID,
+    ) -> dict[str, Any]:
+
+        turn = self.turn_service.get_turn(turn_id)
+
+        if turn is None:
+            raise AgentTurnNotFoundError(
+                "Agent turn does not exist."
+            )
+
+        state = turn["execution_state"]
+
+        if turn["status"] == "waiting_for_approval":
+            pending = state.get("pending_approval")
+
+            if pending is None:
+                raise AgentExecutionError(
+                    "Waiting turn has no pending approval state."
+                )
+
+            approval = self.approval_service.get_by_idempotency_key(
+                pending["tool_call_id"]
+            )
+
+            if approval is None:
+                # The approval creation transaction may not have
+                # completed. Retry it using the persisted intent.
+                return self._ensure_approval_request(
+                    turn_id,
+                    state,
+                )
+
+            pending["approval_id"] = approval["id"]
+            pending["approval_creation_pending"] = False
+
+            self._save_state(
+                turn_id,
+                state,
+            )
+
+            return {
+                "status": (
+                    "approval_required"
+                    if approval["decision"] == "pending"
+                    else "approval_decided"
+                ),
+                "turn_id": str(turn_id),
+                "approval": approval,
+            }
+
+        if turn["status"] == "ready":
+            pending = state.get("pending_approval")
+
+            if pending is None:
+                raise AgentExecutionError(
+                    "Ready turn has no pending approval state."
+                )
+
+            approval = self.approval_service.get_by_idempotency_key(
+                pending["tool_call_id"]
+            )
+
+            if approval is None:
+                raise AgentExecutionError(
+                    "Could not find the approval associated with this turn."
+                )
+
+            return self.resume_after_approval(
+                UUID(approval["id"])
+            )
+
+        if turn["status"] == "running":
+            pending = state.get("pending_approval")
+
+            if pending is not None:
+                return self._ensure_approval_request(
+                    turn_id,
+                    state,
+                )
+
+            if state.get("tool_calls"):
+                result = self._process_tool_calls(
+                    turn_id,
+                    state,
+                )
+
+                if result is not None:
+                    return result
+
+                state["round_number"] += 1
+                state["tool_calls"] = []
+                state["current_tool_index"] = 0
+
+                self._save_state(
+                    turn_id,
+                    state,
+                )
+
+            return self._drive_turn(
+                turn_id,
+                state,
+            )
+
+        return {
+            "status": turn["status"],
+            "turn_id": str(turn_id),
+        }
+
+

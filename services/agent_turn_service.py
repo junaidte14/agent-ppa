@@ -50,7 +50,7 @@ class AgentTurnService:
             raise ValueError("Execution state must be a dictionary.")
 
         try:
-            json.dumps(execution_state)
+            json.dumps(execution_state, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "Execution state must contain JSON-serializable values."
