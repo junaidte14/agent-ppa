@@ -1,228 +1,555 @@
-# Agent PPA: A Tool-Using AI Agent with Safety and Reliability Controls
+# Agent PPA — Personal Productivity Assistant
 
-A hands-on Python project exploring how to build more reliable tool-using AI agents by combining LLM-based tool selection with application-level validation, authorization, human approval, retry handling, idempotency, operation leases, recovery, and audit logging.
+**A persistent, tool-using AI assistant built with Python, FastAPI, PostgreSQL, React, and TypeScript.**
 
-> **Project status:** Educational and experimental implementation. It is not a production-ready system for payments, messaging, or other high-impact external actions.
+Agent PPA is a hands-on engineering project exploring how to build more reliable tool-using AI agents by combining LLM-based tool selection with application-level validation, authorization, human approval, persistent execution state, idempotency, retry handling, and recovery mechanisms.
+
+The project has evolved from an experimental command-line agent into a full-stack personal productivity assistant with persistent conversations, notes management, and a browser-based human-in-the-loop approval workflow.
+
+> **Project status:** Educational and experimental implementation. This project is not production-ready for high-impact external actions or unrestricted multi-user deployment.
+
+---
 
 ## Why this project?
 
-Connecting an LLM to tools is relatively straightforward. Making sure those tools are invoked safely and reliably is a much harder engineering problem.
+Connecting an LLM to tools is relatively straightforward. Building an agent that executes those tools safely, consistently, and reliably is a much harder engineering problem.
 
-An agent may select the wrong tool, generate malformed arguments, request an unauthorized action, repeat an operation after a timeout, or lose track of an operation when a worker crashes.
+An agent may:
 
-This project explores an important design principle:
+- Select an inappropriate tool.
+- Generate invalid or incomplete arguments.
+- Request an unauthorized operation.
+- Repeat an operation after a timeout.
+- Lose execution state when an application process stops.
+- Encounter provider rate limits or transient failures.
+- Require human authorization before performing a sensitive action.
+
+Agent PPA explores an important design principle:
 
 **The LLM proposes actions; the application validates, authorizes, approves, executes, and records them.**
 
-## Key concepts implemented
+The objective is to understand and implement the engineering mechanisms surrounding tool-using LLM agents rather than relying entirely on an agent framework to manage their execution.
 
-### 1. System prompt guidance
+## Key capabilities
 
-The agent receives instructions describing available tools and appropriate tool-use behavior. Prompts guide model behavior, but are not treated as a security boundary.
+### 1. LLM-powered conversations
 
-### 2. Precise tool definitions
+- Interactive chat interface.
+- Provider-independent LLM integration through LiteLLM.
+- Structured tool calling.
+- Persistent conversation history.
+- Conversation loading, renaming, deletion, and pagination.
+- Multi-step tool execution within an agent turn.
 
-Tools have explicit names, descriptions, and argument schemas. Their definitions are exposed to the LLM through a centralized registry.
+### 2. Notes management
 
-### 3. Schema validation
+The assistant supports persistent notes operations:
 
-Tool arguments are validated using Pydantic before execution. Schemas reject unexpected fields and malformed inputs, helping establish a predictable boundary between model-generated arguments and application code.
+- Create notes.
+- Retrieve notes.
+- Update notes.
+- Delete notes.
+- List notes.
+- Search notes.
 
-### 4. Permission-based access control
+Notes are persisted in PostgreSQL and accessed through separated repository, service, and API layers.
 
-Each tool declares a required permission. An application-level policy checks whether that permission is allowed before the tool can execute. The design follows the principle of least privilege.
+### 3. Application-level tool execution controls
 
-### 5. Human-in-the-loop approval
+The application controls how LLM-proposed tool calls are processed.
 
-Sensitive tools can require an application-level approval callback. The approval decision is made outside the LLM, using validated tool arguments. The example messaging tool is simulated; it does not send real messages.
+- Centralized tool registry.
+- Structured tool definitions.
+- Pydantic argument validation.
+- Permission-based authorization.
+- Controlled tool execution.
+- Tool-call identity and idempotency handling.
 
-### 6. Timeouts and controlled retries
+The LLM is not treated as an authorization authority. Application code determines whether an operation is permitted.
 
-LLM requests have configured timeouts. Tool execution supports bounded retries for explicitly classified transient failures, with exponential backoff. Retries are not automatically safe for operations with external side effects.
+### 4. Persistent human-in-the-loop approval
 
-### 7. Idempotency and concurrency control
+Sensitive operations can require explicit human approval.
 
-SQLite stores operation records keyed by an idempotency key. Repeated requests with the same key can return a recorded result or report an operation that is already in progress, rather than blindly executing it again.
+The browser-based approval workflow follows this general process:
 
-Operation leases and ownership tokens help prevent competing workers from finalizing the same operation. Expired operations are moved to a recovery-required state rather than automatically re-executed.
+1. The LLM proposes a tool call.
+2. The backend validates its arguments and checks its permissions.
+3. The application creates a persistent approval request.
+4. The agent turn pauses while waiting for a decision.
+5. The frontend presents the approval request.
+6. The user approves or rejects the operation.
+7. The backend persists the decision.
+8. If approved, execution resumes using the original tool-call identity.
+9. The agent continues its workflow and persists the resulting execution state.
 
-**Important:** A local idempotency store does not by itself guarantee exactly-once execution in an external service. Safe external side effects require cooperation from that service, such as its own idempotency support, or a reconciliation process.
+Important design consideration: the application does not hold an idempotency execution lease while waiting for human approval. The operation is claimed when it is ready to execute.
 
-### 8. Audit logging and recovery
+The backend uses the previously stored, validated arguments rather than trusting arguments supplied by the browser during approval.
 
-Important execution events are recorded in JSON Lines format. SQLite separately tracks operation lifecycle state, including completion, cancellation, failure, and recovery-required outcomes.
+### 5. PostgreSQL-backed persistence
 
-Audit logs support investigation; operation records support execution-state management. They serve related but distinct purposes.
+The V1 implementation uses PostgreSQL as its primary persistence layer.
 
-## Architecture overview
+SQLAlchemy provides database interaction, while Alembic manages schema migrations.
 
-```text
-User Request
-     |
-     v
-LLM / Agent
-     |
-     v
-Tool Selection
-     |
-     v
-Tool Registry
-     |
-     v
-Permission Check
-     |
-     v
-Argument Validation (Pydantic)
-     |
-     v
-Idempotency Check / Operation Claim (SQLite)
-     |
-     v
-Human Approval (when required)
-     |
-     v
-Tool Execution (bounded retry)
-     |
-     v
-Operation Finalization
-     |
-     v
-Audit Logging
-```
+Persistent application data includes:
 
-The exact execution path depends on whether an idempotency key is supplied and whether the selected tool requires approval.
+- Notes.
+- Conversations.
+- Conversation messages.
+- Agent turns and execution state.
+- Approval requests.
+- Idempotency and operation lifecycle records.
 
-## Current example tools
+### 6. Idempotency and execution ownership
 
-The project currently includes:
+The execution layer uses PostgreSQL-backed operation records to manage repeated tool calls.
 
-- `calculator` — evaluates supported mathematical expressions using a constrained parser.
-- `get_current_datetime` — returns the current date and time.
-- `analyze_text` — performs basic text analysis.
-- `send_message` — demonstrates a sensitive, approval-gated action using simulation rather than real message delivery.
+Implemented mechanisms include:
 
-## Reliability mechanisms
+- Idempotency keys.
+- Atomic operation claiming.
+- Unique operation identity.
+- Execution leases.
+- Lease expiration and renewal.
+- Ownership-token checks.
+- Operation finalization.
+- Explicit recovery-required states.
+- Reconciliation of uncertain operations.
+
+These mechanisms help prevent duplicate execution within the application's execution model.
+
+**Important:** Database idempotency alone cannot guarantee exactly-once execution of external side effects. Reliable external integrations require cooperation from the external service, such as its own idempotency support, or a suitable reconciliation process.
+
+### 7. Durable agent turns and recovery
+
+Agent execution state is persisted so that interrupted workflows can be resumed.
 
 The implementation includes:
 
-- Provider-independent LLM interface and LiteLLM adapter.
-- Centralized tool registry and generated tool definitions.
-- Pydantic argument validation.
-- Permission allowlisting.
-- Human approval callback for sensitive tools.
-- Configurable tool retry policy and LLM request timeouts.
-- SQLite-backed operation records and idempotency keys.
-- Atomic operation claiming.
-- Lease expiration, renewal, and ownership checks.
-- Explicit recovery-required state for uncertain operations.
-- Structured JSONL audit events.
+- Persistent agent-turn lifecycle states.
+- Execution checkpoints.
+- Conversation and message persistence.
+- Resumable approval workflows.
+- Recovery of interrupted turns.
+- Durable retry state.
+- Persisted retry deadlines.
+- Explicit retry handling after provider rate limits.
 
-## Testing
+The system distinguishes between a workflow waiting for approval, a workflow waiting for a retry, and a workflow that has completed or failed.
 
-The project uses `pytest` to test tool behavior and execution controls.
+### 8. Retry and rate-limit handling
 
-The latest full test run reported **71 passing tests** (November 18, 2026). This is a point-in-time result; run the test suite in your own environment to verify the current checkout.
+LLM requests can encounter provider rate limits and transient errors.
 
-From the repository root:
+The application includes:
 
-```powershell
-python -m pytest -v
+- LLM request timeouts.
+- Rate-limit error handling.
+- Retry-delay extraction where available.
+- Persisted retry deadlines.
+- Explicit user-triggered retry.
+- Recovery-aware execution state.
+
+A workflow waiting for a retry is not automatically resumed simply because the application restarts. Its persisted state is used to determine when and how it can resume.
+
+Retries are not universally safe for operations with external side effects.
+
+---
+
+## Architecture overview
+
+The application separates the user interface, API layer, agent execution, business services, repositories, and persistence.
+
+```text
+                  User
+                   |
+                   v
+          React / TypeScript UI
+                   |
+                   v
+             FastAPI Backend
+                   |
+          +--------+--------+
+          |                 |
+          v                 v
+      Chat API          Notes API
+          |
+          v
+    Agent Execution Service
+          |
+          v
+       Agent Loop
+          |
+          v
+    LLM Client / LiteLLM
+          |
+          v
+     Structured Tool Calls
+          |
+          v
+      Tool Registry
+          |
+          v
+  Validation and Authorization
+          |
+          v
+    Approval Requirement?
+          |
+       +--+--+
+       |     |
+      Yes    No
+       |     |
+       v     |
+ Persistent  |
+  Approval   |
+       |     |
+       v     |
+ Browser Decision
+       |
+       v
+  Approved / Rejected
+       |
+       v
+ Idempotency Claim
+       |
+       v
+  Tool Execution
+       |
+       v
+ Operation Finalization
+       |
+       v
+ Persistent Agent State
+       |
+       v
+   PostgreSQL
 ```
 
-Run a specific test module:
+The exact execution path depends on the tool's permissions, approval requirements, and existing operation state.
 
-```powershell
-python -m pytest tests/test_tool_architecture.py -v
-python -m pytest tests/test_idempotency.py -v
-python -m pytest tests/test_agent_idempotency.py -v
+### Architectural separation
+
+The main architectural responsibilities are:
+
+| Layer | Responsibility |
+|---|---|
+| Frontend | Chat, notes, conversation management, approval interface |
+| API | HTTP endpoints and request/response handling |
+| Agent execution | Tool-call orchestration and resumable agent workflows |
+| Services | Business logic, approval management, turn management |
+| Repositories | Database operations and persistence |
+| Database | Persistent application and execution state |
+| LLM adapter | Provider-independent model communication |
+
+---
+
+## Technology stack
+
+| Component | Technology |
+|---|---|
+| Programming language | Python |
+| Backend framework | FastAPI |
+| Frontend | React |
+| Frontend language | TypeScript |
+| Frontend tooling | Vite |
+| Database | PostgreSQL |
+| ORM | SQLAlchemy |
+| Database migrations | Alembic |
+| Data validation | Pydantic |
+| LLM integration | LiteLLM |
+| Testing | pytest |
+
+---
+
+## Project structure
+
+The project is organized around separate application responsibilities.
+
+```text
+agent-ppa/
+│
+├── api/
+│   ├── dependencies/
+│   ├── routes/
+│   ├── schemas/
+│   └── main.py
+│
+├── database/
+│   ├── models/
+│   ├── base.py
+│   └── connection.py
+│
+├── repositories/
+│
+├── services/
+│
+├── tools/
+│
+├── migrations/
+│   └── versions/
+│
+├── tests/
+│
+├── frontend/
+│
+├── prompts.py
+├── agent.py
+├── litellm_adapter.py
+├── llm_interface.py
+├── requirements.txt
+├── alembic.ini
+└── README.md
 ```
 
-Tests cover areas including validation, authorization, approval handling, retries, idempotency, duplicate requests, lease expiration, and recovery behavior.
+The tree is a high-level overview; individual modules may evolve as the application develops.
+
+---
 
 ## Getting started
 
 ### Requirements
 
-- Python 3.12 or compatible version
-- An API key for a supported LLM provider configured through the project's environment/configuration
-- Project dependencies installed in a virtual environment
+- Python 3.12 or compatible version.
+- PostgreSQL.
+- Node.js and npm.
+- An API key for a supported LLM provider.
+- Git.
 
-### Setup
-
-Clone the repository and enter the project directory:
+### 1. Clone the repository
 
 ```powershell
 git clone https://github.com/junaidte14/agent-ppa.git
 cd agent-ppa
 ```
 
-Create and activate a virtual environment (Windows PowerShell):
+### 2. Set up the Python environment
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+python -m venv venv
+.\venv\Scripts\Activate.ps1
 ```
 
-Install dependencies:
+Install backend dependencies:
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-Configure the required LLM provider credentials and model settings according to `config.py` and the project's environment-variable conventions. Do not commit API keys or other secrets.
+### 3. Configure PostgreSQL
 
-Run the agent:
+Create a PostgreSQL database for the application.
 
-```powershell
-python main.py
+The current development database is named:
+
+```text
+agent_ppa_v1
 ```
 
-Run tests:
+Configure the database connection using the environment-variable convention expected by the current database connection module.
+
+Do not commit database credentials, API keys, or other secrets.
+
+### 4. Configure the LLM provider
+
+Configure the required provider credentials and model settings according to the current project configuration.
+
+The LLM integration is implemented through a provider-independent interface and LiteLLM adapter.
+
+### 5. Apply database migrations
+
+From the project root:
+
+```powershell
+alembic upgrade head
+```
+
+To inspect the current migration revision:
+
+```powershell
+alembic current
+```
+
+### 6. Start the backend
+
+The FastAPI application is defined in:
+
+```text
+api/main.py
+```
+
+A typical development startup command is:
+
+```powershell
+uvicorn api.main:app --reload
+```
+
+The API documentation is available at:
+
+```text
+http://127.0.0.1:8000/docs
+```
+
+The health endpoint is:
+
+```text
+http://127.0.0.1:8000/api/health
+```
+
+### 7. Start the frontend
+
+Open another terminal and navigate to the frontend directory:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Vite normally serves the development frontend at:
+
+```text
+http://localhost:5173
+```
+
+Follow the frontend configuration if the development port differs.
+
+---
+
+## Testing
+
+The backend uses pytest for automated testing.
+
+Run the complete test suite from the repository root:
 
 ```powershell
 python -m pytest -v
 ```
 
-> If the repository's dependency file or configuration conventions change, follow the current files in the checkout. This README describes the project state and setup pattern, not a guarantee that every environment has identical configuration.
+The latest reported full test run for this development milestone was:
+
+**383 passing tests.**
+
+This is a point-in-time result, not a guarantee that every checkout or environment will produce the same result. Run the suite against the release commit to verify it independently.
+
+The tests cover areas including:
+
+- Tool execution and validation.
+- Permission enforcement.
+- Idempotency and operation claiming.
+- Lease ownership and expiration.
+- Approval creation and decisions.
+- Approval-based execution resumption.
+- Conversation persistence.
+- Agent-turn lifecycle management.
+- Recovery of interrupted workflows.
+- Rate-limit retry handling.
+- API behavior.
+
+---
 
 ## Current limitations and security considerations
 
-This project is an evolving learning and experimentation codebase. In particular:
+Agent PPA is an evolving engineering and research project. Several limitations remain.
 
-- The permission policy is an application-level allowlist, not a complete identity-aware authorization system.
-- Human approval is demonstrated through a local callback; a production approval workflow needs authenticated users, secure interfaces, and tamper-resistant records.
-- The messaging tool is simulated.
-- Tool retry safety depends on the operation and external service semantics.
-- SQLite leases coordinate local operation ownership; they do not fence off side effects in an external system.
-- An expired lease means the outcome may be uncertain. It does not prove the action did not happen.
-- Prompt instructions and tool descriptions do not independently defend against prompt injection.
-- Production use would require additional controls, such as secret management, identity and access management, stronger isolation, rate limiting, monitoring, external-service idempotency, and security testing.
+- **Authentication and authorization:** A complete identity-aware, multi-user authentication and resource-ownership system has not yet been implemented.
+- **Multi-worker coordination:** The current process-local turn lock coordinates execution within one application process. It is not a distributed locking mechanism for multiple Uvicorn workers.
+- **External side effects:** Database idempotency does not independently guarantee exactly-once behavior in external services.
+- **Approval security:** Persistent approval is implemented, but production deployment requires authenticated users, secure authorization boundaries, and additional operational controls.
+- **Monitoring:** Structured execution observability and a comprehensive activity/event history are planned.
+- **Prompt injection:** Prompt instructions and tool descriptions are not sufficient security boundaries against malicious or untrusted input.
+- **Production deployment:** Additional work is required for secret management, access control, isolation, rate limiting, monitoring, security testing, and operational reliability.
 
-## Roadmap
+The current implementation should be evaluated in a controlled environment and should not be used for unrestricted high-impact actions.
 
-Planned learning and engineering work includes:
+---
 
-- Threat modeling and adversarial testing.
-- Prompt-injection tests involving untrusted tool output.
-- Fault injection and concurrency stress tests.
-- More structured execution traces and failure attribution.
-- Reproducible reliability and safety evaluation.
+## Development roadmap
+
+The project is being developed incrementally, with an emphasis on understanding the underlying engineering concepts before introducing higher-level agent frameworks.
+
+Planned work includes:
+
+### 1. Durable execution observability
+
+- Structured agent execution events.
+- Activity history and execution timelines.
+- Tool-call lifecycle tracking.
+- Approval, retry, and recovery event tracking.
+- Failure attribution and execution metrics.
+
+### 2. Experiment tracking
+
+- Reproducible experiment configurations.
+- Model and prompt version tracking.
+- Agent and tool-definition version tracking.
+- Trial-level execution records.
+
+### 3. Benchmark-driven evaluation
+
+- Custom PPA task benchmark.
+- Automated final-state verification.
+- Repeated-run consistency measurements.
+- Tool-selection and argument accuracy.
+- Reliability and safety metrics.
+- Latency and token-cost analysis.
+
+### 4. Research and comparative evaluation
+
+Potential evaluation directions include:
+
+- Berkeley Function Calling Leaderboard (BFCL).
+- τ-bench.
+- AgentDojo.
+
+The objective is to investigate how application-level execution controls influence reliability, safety, and consistency in tool-using LLM agents.
+
+These are planned evaluation activities; no comparative benchmark performance claims are made by this release.
+
+---
 
 ## Learning and research motivation
 
-This project is also a practical foundation for studying the reliability and safety of tool-using LLM agents. The longer-term research interest is to evaluate how application-level controls affect execution reliability, safety decisions, and the consistency of explanations under repeated requests and injected failures.
+Agent PPA is also a practical foundation for research into reliable and explainable safety enforcement in tool-using LLM agents.
 
-The implementation should be treated as an experimental platform, not as evidence that any particular control is universally effective. Those claims require controlled comparisons and empirical evaluation.
+The broader research interest is to investigate:
+
+1. **Execution reliability:** How do application-level controls affect repeated execution, failures, retries, and recovery?
+2. **Safety enforcement:** How effectively can permission policies and human approval prevent unauthorized operations?
+3. **Consistency:** How stable are agent decisions and execution outcomes across repeated requests?
+4. **Observability:** How can execution traces support failure attribution and reproducible evaluation?
+5. **Trade-offs:** What impact do safety mechanisms have on task completion, latency, and operational cost?
+
+The application is intended to serve as an experimental platform for controlled comparisons and empirical evaluation.
+
+The existence of a safety or reliability mechanism does not establish that it is universally effective. Such claims require systematic testing and comparative evidence.
+
+---
 
 ## References
 
+### Engineering documentation
+
+- [FastAPI documentation](https://fastapi.tiangolo.com/)
+- [React documentation](https://react.dev/)
+- [TypeScript documentation](https://www.typescriptlang.org/docs/)
 - [LiteLLM documentation](https://docs.litellm.ai/docs/)
-- [Pydantic models and validation](https://docs.pydantic.dev/latest/concepts/models/)
-- [Python `sqlite3` documentation](https://docs.python.org/3/library/sqlite3.html)
+- [Pydantic documentation](https://docs.pydantic.dev/latest/)
+- [SQLAlchemy documentation](https://docs.sqlalchemy.org/en/20/)
+- [Alembic documentation](https://alembic.sqlalchemy.org/en/latest/)
+- [PostgreSQL documentation](https://www.postgresql.org/docs/)
 - [pytest documentation](https://docs.pytest.org/en/stable/)
+
+### Reliability and agent evaluation research
+
 - [AWS Builders' Library: Making retries safe with idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)
-- [OWASP GenAI Security Project: Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/)
-- [AgentDojo: Evaluating prompt-injection attacks and defenses for LLM agents](https://arxiv.org/abs/2406.13352)
+- [τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains](https://arxiv.org/abs/2406.12045)
+- [AgentDojo: A Dynamic Environment to Evaluate Prompt Injection Attacks and Defenses for LLM Agents](https://arxiv.org/abs/2406.13352)
+- [Berkeley Function Calling Leaderboard](https://gorilla.cs.berkeley.edu/leaderboard)
+- [AgentBench: Evaluating LLMs as Agents](https://arxiv.org/abs/2308.03688)
+
+---
 
 ## Author
 
@@ -230,4 +557,8 @@ The implementation should be treated as an experimental platform, not as evidenc
 
 ## Repository
 
-[View the Agent PPA source code](https://github.com/junaidte14/agent-ppa)
+[GitHub — Agent PPA](https://github.com/junaidte14/agent-ppa)
+
+---
+
+**Agent PPA is an evolving engineering project. Its releases preserve implementation milestones while the project progresses toward systematic reliability, safety, and benchmark-driven evaluation.**
