@@ -35,6 +35,7 @@ app.include_router(approvals_router)
 @app.get("/api/health")
 def health_check():
     return {
-        "status": "ok",
-        "service": "agent-ppa-api",
+        "status": "healthy",
+        "application": "agent-ppa-api",
+        "version": app.version,
     }

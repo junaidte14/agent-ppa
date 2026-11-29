@@ -55,17 +55,6 @@ export default function Sidebar({
           </button>
         </div>
 
-        <button className="workspace-selector">
-          <div className="workspace-avatar">J</div>
-
-          <div className="workspace-copy">
-            <strong>My Workspace</strong>
-            <span>Personal account</span>
-          </div>
-
-          <ChevronDown size={16} />
-        </button>
-
         <nav className="navigation">
           {navigationSections.map((section) => {
             const items = navigation.filter(

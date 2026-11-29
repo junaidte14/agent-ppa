@@ -4,10 +4,8 @@ import {
   ArrowRight,
   Bot,
   BrainCircuit,
-  Check,
   MessageSquare,
   NotebookPen,
-  Search,
   Sparkles,
 } from "lucide-react";
 
@@ -57,9 +55,12 @@ export default function DashboardPage({
           <div className="assistant-title-row">
             <h3>Your PPA assistant</h3>
 
-            <span className="agent-badge">
-              <span />
-              Agent ready
+            <span className={`agent-badge ${backendStatus}`}>
+              {backendStatus === "online"
+                ? "Agent ready"
+                : backendStatus === "offline"
+                  ? "Agent unavailable"
+                  : "Checking agent"}
             </span>
           </div>
 
@@ -109,84 +110,12 @@ export default function DashboardPage({
           />
 
           <CapabilityCard
-            icon={<Search />}
-            title="Search"
-            description="Find information in your notes."
-            status="Backend implemented"
-            onClick={() => navigate("Search")}
-          />
-
-          <CapabilityCard
             icon={<Activity />}
             title="Activity"
             description="Explore your agent's operations."
             status="Coming soon"
             onClick={() => navigate("Activity")}
           />
-        </div>
-      </section>
-
-      <section className="section-block">
-        <div className="section-heading">
-          <div>
-            <h3>System status</h3>
-            <p>Current application infrastructure</p>
-          </div>
-        </div>
-
-        <div className="system-card">
-          <div className="system-item">
-            <div className="system-icon">
-              <Bot size={20} />
-            </div>
-
-            <div>
-              <strong>FastAPI backend</strong>
-              <span>Application API</span>
-            </div>
-
-            <span className={`system-state ${backendStatus}`}>
-              {backendStatus === "online"
-                ? "Connected"
-                : backendStatus === "offline"
-                  ? "Unavailable"
-                  : "Checking"}
-            </span>
-          </div>
-
-          <div className="system-divider" />
-
-          <div className="system-item">
-            <div className="system-icon database-icon">
-              <Check size={20} />
-            </div>
-
-            <div>
-              <strong>PostgreSQL</strong>
-              <span>Existing persistence layer</span>
-            </div>
-
-            <span className="system-state planned">
-              Existing setup
-            </span>
-          </div>
-
-          <div className="system-divider" />
-
-          <div className="system-item">
-            <div className="system-icon agent-icon">
-              <BrainCircuit size={20} />
-            </div>
-
-            <div>
-              <strong>Agent engine</strong>
-              <span>Existing Python implementation</span>
-            </div>
-
-            <span className="system-state planned">
-              CLI available
-            </span>
-          </div>
         </div>
       </section>
 
