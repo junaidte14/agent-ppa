@@ -31,12 +31,19 @@ export interface ConversationListResponse {
   offset: number;
 }
 
+export type ConversationRecoveryStatus =
+  | "no_active_turn"
+  | "completed"
+  | "approval_required"
+  | "waiting_for_retry";
+
 export interface ConversationRecoveryResponse {
   conversation_id: string;
   turn_id: string | null;
-  status: "no_active_turn" | "completed" | "approval_required";
+  status: ConversationRecoveryStatus;
   reply: string | null;
   approval: Approval | null;
+  retry_after_at: string | null;
 }
 
 export function getConversations(
@@ -66,6 +73,15 @@ export function recoverConversation(
 ): Promise<ConversationRecoveryResponse> {
   return apiClient.post(
     `/api/conversations/${conversationId}/recover`,
+    {},
+  );
+}
+
+export function retryConversation(
+  conversationId: string,
+): Promise<ConversationRecoveryResponse> {
+  return apiClient.post(
+    `/api/conversations/${conversationId}/retry`,
     {},
   );
 }

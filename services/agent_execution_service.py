@@ -3,6 +3,7 @@ import json
 import hashlib
 from typing import Any
 from uuid import UUID
+from datetime import datetime, timedelta, timezone
 
 from llm_interface import LLMClient, LLMRateLimitError
 from prompts import SYSTEM_PROMPT
@@ -59,6 +60,7 @@ class AgentExecutionService:
     - Persist and resume human approval requests.
     - Preserve multi-tool execution state.
     - Recover interrupted execution.
+    - Support durable, explicit retries after LLM rate limits.
 
     This service deliberately does not use the synchronous CLI
     approval callback or tools.registry.execute_tool().
@@ -284,8 +286,6 @@ class AgentExecutionService:
 
         state = self._initial_state()
 
-        # Reuse persisted conversation history as LLM context.
-        # System instructions are added separately by _build_messages().
         for message in prior_messages:
             if not isinstance(message, dict):
                 raise ValueError(
@@ -327,8 +327,6 @@ class AgentExecutionService:
             )
 
         except LLMRateLimitError as error:
-            # The execution state has already been checkpointed.
-            # Keep the turn running so recover_turn() can resume it.
             error.turn_id = str(turn_id)
             raise
 
@@ -355,8 +353,6 @@ class AgentExecutionService:
 
         while state["round_number"] < MAX_TOOL_ROUNDS:
 
-            # Recover an interrupted approval creation before
-            # requesting another LLM response.
             pending = state.get("pending_approval")
 
             if pending is not None:
@@ -365,10 +361,46 @@ class AgentExecutionService:
                     state,
                 )
 
-            response = self.llm.complete_with_tools(
-                messages=self._build_messages(state),
-                tools=self.tool_definitions,
-            )
+            try:
+                response = self.llm.complete_with_tools(
+                    messages=self._build_messages(state),
+                    tools=self.tool_definitions,
+                )
+
+            except LLMRateLimitError as error:
+                retry_after_at = None
+
+                if error.retry_after_seconds is not None:
+                    retry_after_at = (
+                        datetime.now(timezone.utc)
+                        + timedelta(
+                            seconds=max(
+                                0,
+                                float(error.retry_after_seconds),
+                            )
+                        )
+                    )
+
+                try:
+                    paused = self.turn_service.pause_for_retry(
+                        turn_id=turn_id,
+                        retry_after_at=retry_after_at,
+                    )
+                except Exception as pause_error:
+                    raise AgentExecutionError(
+                        "The LLM was rate-limited, but the agent turn "
+                        "could not be moved into its retry state. "
+                        "Inspect the persisted turn before attempting recovery."
+                    ) from pause_error
+
+                if not paused:
+                    raise AgentExecutionError(
+                        "The LLM was rate-limited, but the agent turn "
+                        "could not be paused for retry."
+                    )
+
+                error.turn_id = str(turn_id)
+                raise
 
             if not isinstance(response, dict):
                 raise AgentExecutionError(
@@ -459,7 +491,11 @@ class AgentExecutionService:
         self,
         tool_name: str,
         arguments_json: str,
-    ) -> tuple[Tool | None, dict[str, Any] | None, dict[str, Any] | None]:
+    ) -> tuple[
+        Tool | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+    ]:
         tool = self.tool_registry.get(tool_name)
 
         if tool is None:
@@ -467,7 +503,6 @@ class AgentExecutionService:
                 "error": f"Unknown tool: {tool_name}"
             }
 
-        # Authorization happens before argument validation.
         if not self.policy.is_allowed(tool.required_permission):
             return None, None, {
                 "error": (
@@ -567,6 +602,7 @@ class AgentExecutionService:
                     result,
                 )
                 continue
+
             if tool.requires_approval:
                 self._create_approval_intent(
                     turn_id=turn_id,
@@ -710,8 +746,6 @@ class AgentExecutionService:
             finalized = False
 
         if not finalized:
-            # The tool may already have performed an external action.
-            # Never retry automatically in this situation.
             return self._tool_error_result(
                 call_id,
                 tool.name,
@@ -813,8 +847,6 @@ class AgentExecutionService:
             "approval_creation_pending": True,
         }
 
-        # Persist the intent before creating the approval.
-        # A crash here is recoverable using the same call ID.
         self._save_state(
             turn_id,
             state,
@@ -847,7 +879,6 @@ class AgentExecutionService:
         pending["approval_id"] = approval["id"]
         pending["approval_creation_pending"] = False
 
-        # This update is permitted while the turn is waiting for approval.
         self._save_state(
             turn_id,
             state,
@@ -933,7 +964,6 @@ class AgentExecutionService:
 
         if turn["status"] == "ready":
             self.turn_service.resume_turn(turn_id)
-
             turn = self.turn_service.get_turn(turn_id)
 
         elif turn["status"] != "running":
@@ -944,9 +974,6 @@ class AgentExecutionService:
         state = turn["execution_state"]
         pending = state.get("pending_approval")
 
-        # The approval may already have been executed and its tool
-        # result checkpointed before the subsequent LLM request failed.
-        # In that case, continue from the saved execution state.
         if pending is None:
             return self.recover_turn(turn_id)
 
@@ -998,8 +1025,6 @@ class AgentExecutionService:
                 )
 
             else:
-                # Revalidate persisted arguments. Never accept arguments
-                # supplied by the frontend during approval.
                 try:
                     native_arguments = tool.validate_argument_dict(
                         approval["arguments"]
@@ -1037,7 +1062,6 @@ class AgentExecutionService:
                     )
 
         else:
-            # Rejection never claims or executes the operation.
             result = self._tool_error_result(
                 call_id,
                 tool_name,
@@ -1104,9 +1128,49 @@ class AgentExecutionService:
         )
 
     # ---------------------------------------------------------
-    # Recovery entry point
+    # Explicit rate-limit retry
     # ---------------------------------------------------------
 
+    def retry_turn(
+        self,
+        turn_id: UUID,
+    ) -> dict[str, Any]:
+        """
+        Explicitly resume an agent turn paused by an LLM rate limit.
+
+        The persisted retry deadline is checked by the turn service.
+        The status transition from waiting_for_retry to running is
+        persisted before execution resumes.
+
+        Recovery then continues from the saved execution state.
+        Previously checkpointed tool results are not executed again.
+        """
+        turn = self.turn_service.get_turn(turn_id)
+
+        if turn is None:
+            raise AgentTurnNotFoundError(
+                "Agent turn does not exist."
+            )
+
+        if turn["status"] != "waiting_for_retry":
+            raise InvalidAgentTurnStateError(
+                "Only a turn waiting for retry can be retried."
+            )
+
+        resumed = self.turn_service.resume_after_retry(
+            turn_id=turn_id,
+        )
+
+        if not resumed:
+            raise InvalidAgentTurnStateError(
+                "The agent turn could not be resumed for retry."
+            )
+
+        return self.recover_turn(turn_id)
+
+    # ---------------------------------------------------------
+    # Recovery entry point
+    # ---------------------------------------------------------
 
     @staticmethod
     def _validate_recovered_approval(
@@ -1138,7 +1202,6 @@ class AgentExecutionService:
                 "Recovered approval arguments do not match the saved intent."
             )
 
-    
     def recover_turn(
         self,
         turn_id: UUID,
@@ -1153,6 +1216,19 @@ class AgentExecutionService:
 
         state = turn["execution_state"]
 
+        # -----------------------------------------------------
+        # Rate-limit recovery: inspection only
+        # -----------------------------------------------------
+        if turn["status"] == "waiting_for_retry":
+            return {
+                "status": "waiting_for_retry",
+                "turn_id": str(turn_id),
+                "retry_after_at": turn.get("retry_after_at"),
+            }
+
+        # -----------------------------------------------------
+        # Waiting for human approval
+        # -----------------------------------------------------
         if turn["status"] == "waiting_for_approval":
             pending = state.get("pending_approval")
 
@@ -1166,9 +1242,6 @@ class AgentExecutionService:
             )
 
             if approval is None:
-                # Approval creation and the transition to
-                # waiting_for_approval are committed atomically.
-                # A missing approval here indicates inconsistent state.
                 raise AgentExecutionError(
                     "Waiting turn has no persisted approval request."
                 )
@@ -1195,41 +1268,9 @@ class AgentExecutionService:
                 "approval": approval,
             }
 
-            pending = state.get("pending_approval")
-
-            if pending is None:
-                raise AgentExecutionError(
-                    "Waiting turn has no pending approval state."
-                )
-
-            approval = self.approval_service.get_by_idempotency_key(
-                pending["tool_call_id"]
-            )
-
-            if approval is None:
-                # Retry approval creation using the persisted intent.
-                return self._ensure_approval_request(
-                    turn_id,
-                    state,
-                )
-
-            self._validate_recovered_approval(
-                turn_id,
-                pending,
-                approval,
-            )
-
-            pending["approval_id"] = approval["id"]
-            pending["approval_creation_pending"] = False
-
-            self._save_state(turn_id, state)
-
-            return {
-                "status": "approval_required",
-                "turn_id": str(turn_id),
-                "approval": approval,
-            }
-
+        # -----------------------------------------------------
+        # Approval decision was committed; execution can resume
+        # -----------------------------------------------------
         if turn["status"] == "ready":
             pending = state.get("pending_approval")
 
@@ -1253,10 +1294,18 @@ class AgentExecutionService:
                 approval,
             )
 
+            if approval["decision"] == "pending":
+                raise AgentExecutionError(
+                    "Ready turn has an approval that is still pending."
+                )
+
             return self.resume_after_approval(
                 UUID(approval["id"])
             )
 
+        # -----------------------------------------------------
+        # Recover interrupted execution
+        # -----------------------------------------------------
         if turn["status"] == "running":
             pending = state.get("pending_approval")
 
@@ -1266,8 +1315,6 @@ class AgentExecutionService:
                 )
 
                 if approval is None:
-                    # The approval may not have been created before
-                    # the interruption. Retry using the saved intent.
                     return self._ensure_approval_request(
                         turn_id,
                         state,
@@ -1291,20 +1338,13 @@ class AgentExecutionService:
                         "approval": approval,
                     }
 
-                # Critical recovery case:
-                # The approval decision was committed, the turn was
-                # transitioned back to running, but execution did not
-                # finish before the interruption.
-                #
-                # resume_after_approval() uses the persisted decision
-                # and original idempotency key. It will not trust
-                # arguments supplied by the frontend.
                 return self.resume_after_approval(
                     UUID(approval["id"])
                 )
 
-            # No approval is pending. Continue any interrupted
-            # multi-tool sequence from its saved index.
+            # Continue an interrupted multi-tool sequence from its
+            # persisted index. Previously checkpointed results are
+            # not executed again.
             if state.get("tool_calls"):
                 result = self._process_tool_calls(
                     turn_id,
@@ -1328,8 +1368,10 @@ class AgentExecutionService:
                 state,
             )
 
+        # -----------------------------------------------------
+        # Terminal or unsupported state
+        # -----------------------------------------------------
         return {
             "status": turn["status"],
             "turn_id": str(turn_id),
         }
-

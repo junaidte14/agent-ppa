@@ -137,7 +137,8 @@ def chat(
                 "The AI provider is temporarily rate-limiting requests. "
                 "The agent turn has been preserved for recovery."
             ),
-            "turn_id": error.turn_id,
+            "turn_id": str(error.turn_id),
+            "conversation_id": str(conversation_id),
         }
 
         headers = {}

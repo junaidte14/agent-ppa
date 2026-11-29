@@ -4,7 +4,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from uuid import uuid4, UUID
 from unittest.mock import Mock
-
+from services.agent_turn_service import InvalidAgentTurnStateError
 import pytest
 from llm_interface import LLMRateLimitError
 from services.agent_execution_service import (
@@ -141,6 +141,49 @@ class FakeTurnService:
 
     def fail_turn(self, turn_id):
         self.turns[str(turn_id)]["status"] = "failed"
+        return True
+
+    def pause_for_retry(
+        self,
+        turn_id,
+        retry_after_at=None,
+    ):
+        turn = self.turns.get(str(turn_id))
+
+        if turn is None:
+            return False
+
+        if turn["status"] != "running":
+            return False
+
+        turn["status"] = "waiting_for_retry"
+        turn["retry_after_at"] = retry_after_at
+
+        return True
+
+
+    def resume_after_retry(self, turn_id):
+        turn = self.turns.get(str(turn_id))
+
+        if turn is None:
+            return False
+
+        if turn["status"] != "waiting_for_retry":
+            return False
+
+        retry_after_at = turn.get("retry_after_at")
+
+        if retry_after_at is not None:
+            from datetime import datetime, timezone
+
+            if datetime.now(timezone.utc) < retry_after_at:
+                raise InvalidAgentTurnStateError(
+                    "The retry deadline has not been reached."
+                )
+
+        turn["status"] = "running"
+        turn["retry_after_at"] = None
+
         return True
 
 
@@ -1217,19 +1260,14 @@ def test_rate_limit_after_approved_tool_recovers_without_reexecution():
 
     approval_id = UUID(result["approval"]["id"])
 
-    service.decide_approval(
-        approval_id,
-        "approved",
-    )
+    service.decide_approval(approval_id, "approved")
 
-    # The tool should execute and checkpoint its result before the
-    # subsequent LLM request raises a rate-limit exception.
     with pytest.raises(LLMRateLimitError):
         service.resume_after_approval(approval_id)
 
     turn = turns.get_turn(result["turn_id"])
 
-    assert turn["status"] == "running"
+    assert turn["status"] == "waiting_for_retry"
     assert turn["execution_state"]["pending_approval"] is None
 
     assert tool.executions == 1
@@ -1246,25 +1284,30 @@ def test_rate_limit_after_approved_tool_recovers_without_reexecution():
     assert len(tool_results) == 1
     assert tool_results[0]["content"] == "Note deleted."
 
-    # Retrying must recover the running turn, not process the
-    # already-completed approval again.
-    recovered = service.resume_after_approval(approval_id)
+    # Recovery must not call the LLM or execute the tool again.
+    recovered = service.recover_turn(UUID(result["turn_id"]))
 
-    assert recovered["status"] == "completed"
-    assert recovered["reply"] == (
+    assert recovered["status"] == "waiting_for_retry"
+    assert fake_llm.calls == 2
+    assert tool.executions == 1
+
+    # Explicit retry resumes the saved execution state.
+    retried = service.retry_turn(UUID(result["turn_id"]))
+
+    assert retried["status"] == "completed"
+    assert retried["reply"] == (
         "The note was deleted successfully."
     )
 
+    assert fake_llm.calls == 3
     assert tool.executions == 1
     assert idempotency.executions_claimed == [
         "call_delete_rate_limit"
     ]
 
-    turn = turns.get_turn(result["turn_id"])
-    assert turn["status"] == "completed"
+    assert turns.get_turn(result["turn_id"])["status"] == "completed"
 
-
-def test_initial_chat_rate_limit_preserves_running_turn():
+def test_initial_chat_rate_limit_pauses_turn_for_retry():
     tool = FakeTool("notes:create")
 
     service, conversation_id, fake_llm, turns, _, _ = make_service(
@@ -1288,13 +1331,19 @@ def test_initial_chat_rate_limit_preserves_running_turn():
     turn = turns.get_turn(turn_id)
 
     assert turn is not None
-    assert turn["status"] == "running"
+    assert turn["status"] == "waiting_for_retry"
 
-    # Recovery should retry the interrupted LLM request.
+    # Recovery is inspection-only; it must not call the LLM.
     recovered = service.recover_turn(UUID(turn_id))
 
-    assert recovered["status"] == "completed"
-    assert recovered["reply"] == (
+    assert recovered["status"] == "waiting_for_retry"
+    assert fake_llm.calls == 1
+
+    # Explicit retry resumes the interrupted LLM request.
+    retried = service.retry_turn(UUID(turn_id))
+
+    assert retried["status"] == "completed"
+    assert retried["reply"] == (
         "Your note request is ready to continue."
     )
 
@@ -1302,7 +1351,6 @@ def test_initial_chat_rate_limit_preserves_running_turn():
 
     turn = turns.get_turn(turn_id)
     assert turn["status"] == "completed"
-
 
 # ---------------------------------------------------------
 # Recovery after approval decision and interruption

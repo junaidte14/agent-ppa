@@ -1,10 +1,10 @@
-
 import json
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from database.connection import SessionLocal
 from database.models import AgentTurn, Conversation
@@ -28,12 +28,22 @@ class InvalidAgentTurnStateError(Exception):
     pass
 
 
+class AgentTurnRetryNotReadyError(Exception):
+    def __init__(self, retry_after_at: datetime):
+        self.retry_after_at = retry_after_at
+        super().__init__(
+            f"This agent turn cannot be retried before "
+            f"{retry_after_at.isoformat()}."
+        )
+
+
 class AgentTurnService:
 
     ACTIVE_STATUSES = (
         "running",
         "waiting_for_approval",
         "ready",
+        "waiting_for_retry",
     )
 
     def __init__(
@@ -63,11 +73,24 @@ class AgentTurnService:
             "conversation_id": str(turn.conversation_id),
             "status": turn.status,
             "execution_state": turn.execution_state,
+            "retry_after_at": turn.retry_after_at,
             "created_at": turn.created_at.isoformat(),
             "updated_at": turn.updated_at.isoformat(),
         }
 
-    
+    @staticmethod
+    def _validate_retry_deadline(
+        retry_after_at: datetime | None,
+    ) -> None:
+        if retry_after_at is not None:
+            if (
+                retry_after_at.tzinfo is None
+                or retry_after_at.utcoffset() is None
+            ):
+                raise ValueError(
+                    "retry_after_at must be timezone-aware."
+                )
+
     def save_checkpoint(
         self,
         turn_id: UUID,
@@ -75,12 +98,6 @@ class AgentTurnService:
         message_keys: list[str],
         execution_state: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """
-        Persist conversation messages and agent execution state
-        atomically within one PostgreSQL transaction.
-
-        Returns None if the agent turn does not exist.
-        """
         self._validate_execution_state(execution_state)
 
         if not isinstance(messages, list):
@@ -111,7 +128,6 @@ class AgentTurnService:
         if len(set(message_keys)) != len(message_keys):
             raise ValueError("Message keys must be unique within a checkpoint.")
 
-        # Normalize messages and ensure they can be persisted as JSON.
         normalized_messages = []
 
         for message in messages:
@@ -131,9 +147,6 @@ class AgentTurnService:
 
         with self.session_factory() as session:
             with session.begin():
-
-                # Lock the turn so concurrent checkpoints or state
-                # transitions cannot modify it simultaneously.
                 turn = AgentTurnRepository.get_by_id_for_update(
                     session,
                     turn_id,
@@ -150,7 +163,6 @@ class AgentTurnService:
 
                 persisted_message_ids = []
 
-                # Persist all messages using the same session/transaction.
                 for message, message_key in zip(
                     normalized_messages,
                     message_keys,
@@ -167,7 +179,6 @@ class AgentTurnService:
                         str(saved_message.id)
                     )
 
-                # Update execution state in the SAME transaction.
                 updated = AgentTurnRepository.update_execution_state(
                     session=session,
                     turn_id=turn.id,
@@ -187,7 +198,6 @@ class AgentTurnService:
                     "message_keys": message_keys,
                 }
 
-
     def create_turn(
         self,
         conversation_id: UUID,
@@ -197,7 +207,6 @@ class AgentTurnService:
 
         with self.session_factory() as session:
             with session.begin():
-                # Serialize turn creation for this conversation.
                 conversation = session.scalar(
                     select(Conversation)
                     .where(Conversation.id == conversation_id)
@@ -311,6 +320,73 @@ class AgentTurnService:
                     session,
                     turn_id,
                     expected_status="ready",
+                    new_status="running",
+                )
+
+    def pause_for_retry(
+        self,
+        turn_id: UUID,
+        retry_after_at: datetime | None = None,
+    ) -> bool:
+        self._validate_retry_deadline(retry_after_at)
+
+        with self.session_factory() as session:
+            with session.begin():
+                turn = AgentTurnRepository.get_by_id_for_update(
+                    session,
+                    turn_id,
+                )
+
+                if turn is None:
+                    return False
+
+                if turn.status != "running":
+                    raise InvalidAgentTurnStateError(
+                        f"Cannot pause a {turn.status} turn for retry. "
+                        "Only running turns can be paused."
+                    )
+
+                return AgentTurnRepository.transition_status(
+                    session=session,
+                    turn_id=turn_id,
+                    expected_status="running",
+                    new_status="waiting_for_retry",
+                    retry_after_at=retry_after_at,
+                )
+
+    def resume_after_retry(
+        self,
+        turn_id: UUID,
+    ) -> bool:
+        with self.session_factory() as session:
+            with session.begin():
+                turn = AgentTurnRepository.get_by_id_for_update(
+                    session,
+                    turn_id,
+                )
+
+                if turn is None:
+                    return False
+
+                if turn.status != "waiting_for_retry":
+                    raise InvalidAgentTurnStateError(
+                        "Only a waiting_for_retry turn can be retried."
+                    )
+
+                now = datetime.now(timezone.utc)
+
+                if (
+                    turn.retry_after_at is not None
+                    and now < turn.retry_after_at
+                ):
+                    raise AgentTurnRetryNotReadyError(
+                        turn.retry_after_at
+                    )
+
+                return AgentTurnRepository.transition_status(
+                    session=session,
+                    turn_id=turn_id,
+                    expected_status="waiting_for_retry",
                     new_status="running",
                 )
 

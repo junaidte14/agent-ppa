@@ -44,6 +44,49 @@ router = APIRouter(
     tags=["Conversations"],
 )
 
+def _recovery_response(
+    conversation_id: UUID,
+    turn_id: UUID,
+    result: dict,
+) -> ConversationRecoveryResponse:
+    result_status = result.get("status")
+
+    if result_status == "completed":
+        return ConversationRecoveryResponse(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            status="completed",
+            reply=result.get("reply") or "",
+        )
+
+    if result_status == "approval_required":
+        approval = result.get("approval")
+
+        if approval is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Recovery returned an invalid approval state.",
+            )
+
+        return ConversationRecoveryResponse(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            status="approval_required",
+            approval=approval,
+        )
+
+    if result_status == "waiting_for_retry":
+        return ConversationRecoveryResponse(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            status="waiting_for_retry",
+            retry_after_at=result.get("retry_after_at"),
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Recovery returned an unsupported agent-turn state.",
+    )
 
 @router.get(
     "",
@@ -211,49 +254,155 @@ def recover_conversation(
                 detail="An unexpected error occurred during recovery.",
             ) from error
 
-    result_status = result.get("status")
+    return _recovery_response(
+        conversation_id=conversation_id,
+        turn_id=current_turn_id,
+        result=result,
+    )
 
-    if result_status == "completed":
-        return ConversationRecoveryResponse(
-            conversation_id=conversation_id,
-            turn_id=current_turn_id,
-            status="completed",
-            reply=result.get("reply") or "",
+@router.post(
+    "/{conversation_id}/retry",
+    response_model=ConversationRecoveryResponse,
+)
+def retry_conversation(
+    conversation_id: UUID,
+    execution_service: AgentExecutionService = Depends(
+        get_agent_execution_service
+    ),
+):
+    """
+    Explicitly retry an agent turn waiting after an LLM rate limit.
+
+    Unlike conversation recovery, this endpoint is allowed to resume
+    LLM execution. It is only called following an explicit user action.
+    """
+
+    conversation = conversation_service.get_conversation(
+        conversation_id
+    )
+
+    if conversation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
         )
 
-    if result_status == "approval_required":
-        approval = result.get("approval")
+    turn_service = execution_service.turn_service
 
-        if approval is None:
-            logger.error(
-                "Recovery returned approval_required without an approval "
-                "for turn %s",
+    turn = turn_service.get_active_turn(
+        conversation_id
+    )
+
+    if turn is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="There is no active agent turn to retry.",
+        )
+
+    turn_id = UUID(turn["id"])
+
+    with get_turn_lock(turn_id):
+        # Re-read under the lock to avoid retrying stale state.
+        turn = turn_service.get_active_turn(
+            conversation_id
+        )
+
+        if turn is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="There is no active agent turn to retry.",
+            )
+
+        current_turn_id = UUID(turn["id"])
+
+        if current_turn_id != turn_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The active agent turn changed during the retry "
+                    "request. Refresh the conversation and try again."
+                ),
+            )
+
+        if turn["status"] != "waiting_for_retry":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The agent turn is not currently waiting for retry."
+                ),
+            )
+
+        try:
+            result = execution_service.retry_turn(
+                current_turn_id
+            )
+
+        except LLMRateLimitError as error:
+            logger.warning(
+                "LLM rate limit while retrying conversation %s, "
+                "turn %s: %s",
+                conversation_id,
+                current_turn_id,
+                error,
+            )
+
+            headers = {}
+
+            if error.retry_after_seconds is not None:
+                headers["Retry-After"] = str(
+                    max(1, int(error.retry_after_seconds))
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    "The agent is still rate-limited. "
+                    "Its retry state has been preserved."
+                ),
+                headers=headers or None,
+            ) from error
+
+        except InvalidAgentTurnStateError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(error),
+            ) from error
+
+        except (
+            AgentExecutionError,
+            AgentTurnNotFoundError,
+        ) as error:
+            logger.exception(
+                "Could not retry conversation %s, turn %s",
+                conversation_id,
                 current_turn_id,
             )
 
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Recovery returned an invalid approval state.",
+                detail=(
+                    "The agent turn could not be retried. "
+                    "Its persisted state has been preserved."
+                ),
+            ) from error
+
+        except Exception as error:
+            logger.exception(
+                "Unexpected error retrying conversation %s, turn %s",
+                conversation_id,
+                current_turn_id,
             )
 
-        return ConversationRecoveryResponse(
-            conversation_id=conversation_id,
-            turn_id=current_turn_id,
-            status="approval_required",
-            approval=approval,
-        )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="An unexpected error occurred during retry.",
+            ) from error
 
-    logger.error(
-        "Unexpected recovery result for turn %s: %s",
-        current_turn_id,
-        result_status,
+    return _recovery_response(
+        conversation_id=conversation_id,
+        turn_id=current_turn_id,
+        result=result,
     )
-
-    raise HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail="Recovery returned an unsupported agent-turn state.",
-    )
-
 
 @router.patch(
     "/{conversation_id}",

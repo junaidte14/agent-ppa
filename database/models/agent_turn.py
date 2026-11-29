@@ -1,4 +1,3 @@
-
 from datetime import datetime
 from uuid import UUID
 
@@ -24,7 +23,7 @@ class AgentTurn(Base):
         CheckConstraint(
             "status IN "
             "('running', 'waiting_for_approval', 'ready', "
-            "'completed', 'failed')",
+            "'waiting_for_retry', 'completed', 'failed')",
             name="ck_agent_turns_status",
         ),
         Index(
@@ -59,6 +58,11 @@ class AgentTurn(Base):
     execution_state: Mapped[dict] = mapped_column(
         JSONB,
         nullable=False,
+    )
+
+    retry_after_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(

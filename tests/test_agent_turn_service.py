@@ -1,7 +1,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-
+from datetime import datetime, timedelta, timezone
 import pytest
 
 from database.connection import SessionLocal
@@ -671,3 +671,221 @@ def test_save_checkpoint_rolls_back_messages_if_state_update_fails(
     assert saved_turn["execution_state"] == {
         "round_number": 0
     }
+
+def test_pause_for_retry_persists_waiting_state(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+    assert agent_turn_service.pause_for_retry(
+        turn_id,
+        deadline,
+    )
+
+    saved = agent_turn_service.get_turn(turn_id)
+
+    assert saved["status"] == "waiting_for_retry"
+    assert saved["retry_after_at"] == deadline
+
+
+def test_pause_for_retry_without_deadline(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    assert agent_turn_service.pause_for_retry(turn_id)
+
+    saved = agent_turn_service.get_turn(turn_id)
+
+    assert saved["status"] == "waiting_for_retry"
+    assert saved["retry_after_at"] is None
+
+
+def test_waiting_for_retry_counts_as_active(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    assert agent_turn_service.pause_for_retry(turn_id)
+
+    active = agent_turn_service.get_active_turn(
+        UUID(conversation_id)
+    )
+
+    assert active is not None
+    assert active["id"] == str(turn_id)
+
+    with pytest.raises(ActiveAgentTurnError):
+        agent_turn_service.create_turn(
+            UUID(conversation_id),
+            initial_state(),
+        )
+
+
+def test_resume_after_retry_rejects_early_retry(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    from services.agent_turn_service import (
+        AgentTurnRetryNotReadyError,
+    )
+
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    deadline = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+    assert agent_turn_service.pause_for_retry(
+        turn_id,
+        deadline,
+    )
+
+    with pytest.raises(AgentTurnRetryNotReadyError):
+        agent_turn_service.resume_after_retry(turn_id)
+
+    saved = agent_turn_service.get_turn(turn_id)
+
+    assert saved["status"] == "waiting_for_retry"
+
+
+def test_resume_after_retry_clears_retry_deadline(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    assert agent_turn_service.pause_for_retry(
+        turn_id,
+        deadline,
+    )
+
+    assert agent_turn_service.resume_after_retry(turn_id)
+
+    saved = agent_turn_service.get_turn(turn_id)
+
+    assert saved["status"] == "running"
+    assert saved["retry_after_at"] is None
+
+
+def test_resume_after_retry_without_deadline(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    assert agent_turn_service.pause_for_retry(turn_id)
+    assert agent_turn_service.resume_after_retry(turn_id)
+
+    saved = agent_turn_service.get_turn(turn_id)
+
+    assert saved["status"] == "running"
+    assert saved["retry_after_at"] is None
+
+
+def test_pause_for_retry_rejects_non_running_turn(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    assert agent_turn_service.complete_turn(turn_id)
+
+    with pytest.raises(InvalidAgentTurnStateError):
+        agent_turn_service.pause_for_retry(turn_id)
+
+
+def test_resume_after_retry_rejects_wrong_state(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    with pytest.raises(InvalidAgentTurnStateError):
+        agent_turn_service.resume_after_retry(turn_id)
+
+
+def test_pause_for_retry_rejects_naive_datetime(
+    agent_turn_service,
+    create_tracked_conversation,
+):
+    conversation_id = create_tracked_conversation()
+
+    turn = agent_turn_service.create_turn(
+        conversation_id=UUID(conversation_id),
+        execution_state=initial_state(),
+    )
+    turn_id = UUID(turn["id"])
+
+    naive_deadline = datetime.now()
+
+    with pytest.raises(ValueError):
+        agent_turn_service.pause_for_retry(
+            turn_id,
+            naive_deadline,
+        )
+
+
+def test_pause_for_retry_returns_false_for_unknown_turn(
+    agent_turn_service,
+):
+    assert agent_turn_service.pause_for_retry(uuid4()) is False
+
+
+def test_resume_after_retry_returns_false_for_unknown_turn(
+    agent_turn_service,
+):
+    assert agent_turn_service.resume_after_retry(uuid4()) is False

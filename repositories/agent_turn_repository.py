@@ -1,4 +1,4 @@
-
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -57,6 +57,7 @@ class AgentTurnRepository:
             "running",
             "waiting_for_approval",
             "ready",
+            "waiting_for_retry",
         )
 
         return session.scalar(
@@ -93,17 +94,25 @@ class AgentTurnRepository:
         turn_id: UUID,
         expected_status: str,
         new_status: str,
+        retry_after_at: datetime | None = None,
     ) -> bool:
+        values: dict[str, Any] = {
+            "status": new_status,
+            "updated_at": func.now(),
+            "retry_after_at": (
+                retry_after_at
+                if new_status == "waiting_for_retry"
+                else None
+            ),
+        }
+
         result = session.execute(
             update(AgentTurn)
             .where(
                 AgentTurn.id == turn_id,
                 AgentTurn.status == expected_status,
             )
-            .values(
-                status=new_status,
-                updated_at=func.now(),
-            )
+            .values(**values)
             .returning(AgentTurn.id)
         )
 

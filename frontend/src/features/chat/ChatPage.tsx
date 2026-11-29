@@ -13,10 +13,12 @@ import {
   getConversation,
   getConversations,
   recoverConversation,
+  retryConversation,
   renameConversation,
   deleteConversation,
   type ConversationMessage,
   type ConversationSummary,
+  type ConversationRecoveryResponse,
 } from "../../services/conversationService";
 
 import {
@@ -31,6 +33,7 @@ import type { ChatMessage as ChatMessageType } from "./chat.types";
 import ChatInput from "./ChatInput";
 import ChatMessage from "./ChatMessage";
 import ConversationList from "./ConversationList";
+import { ApiError } from "../../services/apiClient";
 
 function createMessage(
   role: ChatMessageType["role"],
@@ -71,6 +74,93 @@ function toChatMessages(
     .filter((message) => message.content.trim().length > 0);
 }
 
+/**
+ * Extracts structured information from FastAPI's HTTP 429 response.
+ *
+ * Expected response:
+ * {
+ *   "detail": {
+ *     "message": "...",
+ *     "turn_id": "...",
+ *     "conversation_id": "..."
+ *   }
+ * }
+ */
+function getRateLimitDetails(error: ApiError): {
+  conversationId: string | null;
+  turnId: string | null;
+  message: string | null;
+} {
+  const body = error.responseBody;
+
+  if (!body || typeof body !== "object") {
+    return {
+      conversationId: null,
+      turnId: null,
+      message: null,
+    };
+  }
+
+  const detail = (body as Record<string, unknown>).detail;
+
+  if (!detail || typeof detail !== "object") {
+    return {
+      conversationId: null,
+      turnId: null,
+      message: null,
+    };
+  }
+
+  const data = detail as Record<string, unknown>;
+
+  return {
+    conversationId:
+      typeof data.conversation_id === "string"
+        ? data.conversation_id
+        : null,
+    turnId:
+      typeof data.turn_id === "string"
+        ? data.turn_id
+        : null,
+    message:
+      typeof data.message === "string"
+        ? data.message
+        : null,
+  };
+}
+
+function calculateRetryDeadline(
+  retryAfterSeconds: number | null,
+): string | null {
+  if (
+    retryAfterSeconds === null ||
+    !Number.isFinite(retryAfterSeconds) ||
+    retryAfterSeconds <= 0
+  ) {
+    return null;
+  }
+
+  return new Date(
+    Date.now() + retryAfterSeconds * 1000,
+  ).toISOString();
+}
+
+function formatRetryDeadline(
+  retryAfterAt: string | null,
+): string | null {
+  if (!retryAfterAt) {
+    return null;
+  }
+
+  const deadline = new Date(retryAfterAt);
+
+  if (!Number.isFinite(deadline.getTime())) {
+    return null;
+  }
+
+  return deadline.toLocaleString();
+}
+
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   const [conversationId, setConversationId] = useState<string>();
@@ -86,7 +176,14 @@ export default function ChatPage() {
     useState(false);
 
   const [isRecoveringTurn, setIsRecoveringTurn] = useState(false);
-  const [canRetryRecovery, setCanRetryRecovery] = useState(false);
+  const [isRetryingTurn, setIsRetryingTurn] = useState(false);
+
+  const [isWaitingForRetry, setIsWaitingForRetry] = useState(false);
+  const [retryAfterAt, setRetryAfterAt] = useState<string | null>(
+    null,
+  );
+
+  const [isRetryDeadlineReached, setIsRetryDeadlineReached] = useState(false);
 
   const [isSending, setIsSending] = useState(false);
 
@@ -108,6 +205,44 @@ export default function ChatPage() {
   // Prevent an older conversation request from replacing a newer selection.
   const conversationRequestId = useRef(0);
 
+  useEffect(() => {
+    if (!isWaitingForRetry) {
+      setIsRetryDeadlineReached(false);
+      return;
+    }
+
+    // No known deadline means we cannot safely enable retry.
+    if (!retryAfterAt) {
+      setIsRetryDeadlineReached(false);
+      return;
+    }
+
+    const deadline = new Date(retryAfterAt).getTime();
+
+    // An invalid deadline must not enable retry.
+    if (!Number.isFinite(deadline)) {
+      setIsRetryDeadlineReached(false);
+      return;
+    }
+
+    const remainingTime = deadline - Date.now();
+
+    if (remainingTime <= 0) {
+      setIsRetryDeadlineReached(true);
+      return;
+    }
+
+    setIsRetryDeadlineReached(false);
+
+    const timeoutId = window.setTimeout(() => {
+      setIsRetryDeadlineReached(true);
+    }, remainingTime);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+    };
+  }, [isWaitingForRetry, retryAfterAt]);
+
   async function refreshConversations() {
     try {
       const result = await getConversations(20, 0);
@@ -121,6 +256,55 @@ export default function ChatPage() {
           ? err.message
           : "Could not load conversation history.",
       );
+    }
+  }
+
+  async function refreshTranscript(
+    selectedConversationId: string,
+    requestId?: number,
+  ) {
+    const conversation = await getConversation(
+      selectedConversationId,
+    );
+
+    if (
+      requestId !== undefined &&
+      requestId !== conversationRequestId.current
+    ) {
+      return;
+    }
+
+    setMessages(toChatMessages(conversation.messages));
+  }
+
+  function applyRecoveryResult(
+    recovery: ConversationRecoveryResponse,
+  ) {
+    switch (recovery.status) {
+      case "waiting_for_retry":
+        setIsWaitingForRetry(true);
+        setRetryAfterAt(recovery.retry_after_at);
+        setActiveApproval(null);
+        break;
+
+      case "approval_required":
+        if (!recovery.approval) {
+          throw new Error(
+            "The backend reports that approval is required, but returned no approval details.",
+          );
+        }
+
+        setIsWaitingForRetry(false);
+        setRetryAfterAt(null);
+        setActiveApproval(recovery.approval);
+        break;
+
+      case "completed":
+      case "no_active_turn":
+        setIsWaitingForRetry(false);
+        setRetryAfterAt(null);
+        setActiveApproval(null);
+        break;
     }
   }
 
@@ -204,7 +388,6 @@ export default function ChatPage() {
     requestId: number,
   ) {
     setIsRecoveringTurn(true);
-    setCanRetryRecovery(false);
 
     try {
       const recovery = await recoverConversation(
@@ -213,62 +396,41 @@ export default function ChatPage() {
 
       if (requestId !== conversationRequestId.current) return;
 
-      if (
-        recovery.status === "approval_required" &&
-        !recovery.approval
-      ) {
-        throw new Error(
-          "The backend reports that approval is required, but returned no approval details.",
-        );
-      }
+      applyRecoveryResult(recovery);
 
-      // The recovery operation may have persisted additional messages.
-      // Reload the authoritative conversation transcript.
-      const updatedConversation = await getConversation(
-        selectedConversationId,
-      );
+      // Recovery may have persisted additional messages.
+      await refreshTranscript(selectedConversationId, requestId);
 
       if (requestId !== conversationRequestId.current) return;
 
-      setMessages(toChatMessages(updatedConversation.messages));
-
-      if (recovery.status === "approval_required") {
-        setActiveApproval(recovery.approval);
-      } else {
-        setActiveApproval(null);
-      }
-
       setApprovalDecisionToRetry(null);
-      setCanRetryRecovery(false);
       setError(null);
     } catch (err) {
       if (requestId !== conversationRequestId.current) return;
 
-      setCanRetryRecovery(true);
+      if (err instanceof ApiError && err.isRateLimited) {
+        // Recovery encountered another provider rate limit.
+        // The backend preserves the turn in waiting_for_retry.
+        setIsWaitingForRetry(true);
+        setRetryAfterAt(
+          calculateRetryDeadline(err.retryAfterSeconds),
+        );
 
-      setError(
-        err instanceof Error
-          ? `Conversation loaded, but agent recovery failed: ${err.message}`
-          : "Conversation loaded, but agent recovery failed. You can retry.",
-      );
+        setError(
+          "The agent turn has been preserved, but the provider is still rate-limiting requests.",
+        );
+      } else {
+        setError(
+          err instanceof Error
+            ? `Conversation loaded, but agent recovery failed: ${err.message}`
+            : "Conversation loaded, but agent recovery failed.",
+        );
+      }
     } finally {
       if (requestId === conversationRequestId.current) {
         setIsRecoveringTurn(false);
       }
     }
-  }
-
-  async function handleRetryRecovery() {
-    if (!conversationId || isRecoveringTurn) return;
-
-    const requestId = conversationRequestId.current;
-
-    setError(null);
-
-    await recoverSelectedConversation(
-      conversationId,
-      requestId,
-    );
   }
 
   async function handleSelectConversation(
@@ -278,6 +440,7 @@ export default function ChatPage() {
       isSending ||
       isLoadingConversation ||
       isRecoveringTurn ||
+      isRetryingTurn ||
       isDecidingApproval
     ) {
       return;
@@ -289,7 +452,8 @@ export default function ChatPage() {
 
     setIsLoadingConversation(true);
     setError(null);
-    setCanRetryRecovery(false);
+    setIsWaitingForRetry(false);
+    setRetryAfterAt(null);
     setActiveApproval(null);
     setApprovalDecisionToRetry(null);
 
@@ -303,7 +467,8 @@ export default function ChatPage() {
       setConversationId(conversation.id);
       setMessages(toChatMessages(conversation.messages));
 
-      // Recover the persisted agent turn, not just pending approvals.
+      // The recovery endpoint inspects persisted state.
+      // A waiting_for_retry turn is not automatically retried.
       await recoverSelectedConversation(
         selectedConversationId,
         requestId,
@@ -328,14 +493,15 @@ export default function ChatPage() {
       isSending ||
       isLoadingConversation ||
       isRecoveringTurn ||
+      isRetryingTurn ||
       isDecidingApproval ||
-      activeApproval
+      activeApproval ||
+      isWaitingForRetry
     ) {
       return;
     }
 
     setError(null);
-    setCanRetryRecovery(false);
 
     setMessages((current) => [
       ...current,
@@ -371,15 +537,127 @@ export default function ChatPage() {
 
       await refreshConversations();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Something went wrong while contacting the assistant.",
-      );
+      if (err instanceof ApiError && err.isRateLimited) {
+        const details = getRateLimitDetails(err);
+
+        // For a first message, the server created the conversation
+        // before the provider rate limit occurred. Recover its ID
+        // from the structured 429 response.
+        const preservedConversationId =
+          details.conversationId ?? conversationId;
+
+        if (preservedConversationId) {
+          setConversationId(preservedConversationId);
+
+          setIsWaitingForRetry(true);
+          setRetryAfterAt(
+            calculateRetryDeadline(err.retryAfterSeconds),
+          );
+
+          // Replace optimistic messages with the authoritative
+          // persisted transcript. This avoids duplicate user messages.
+          try {
+            await refreshTranscript(preservedConversationId);
+          } catch {
+            // Keep the optimistic message visible if transcript
+            // retrieval temporarily fails.
+          }
+        } else {
+          setError(
+            "The provider rate-limited the request, but the server did not return a conversation ID. Refresh your conversation history to locate the preserved turn.",
+          );
+        }
+
+        const retryMessage =
+          err.retryAfterSeconds !== null
+            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
+            : "";
+
+        setError(
+          `${details.message ?? "The AI provider is temporarily rate-limiting requests. Your conversation has been preserved."}${retryMessage}`,
+        );
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Something went wrong while contacting the assistant.",
+        );
+      }
 
       await refreshConversations();
     } finally {
       setIsSending(false);
+    }
+  }
+
+  async function handleRetryTurn() {
+    if (
+      !conversationId ||
+      !isWaitingForRetry ||
+      isRetryingTurn ||
+      isRecoveringTurn ||
+      !isRetryDeadlineReached
+    ) {
+      return;
+    }
+
+    const selectedConversationId = conversationId;
+    const requestId = conversationRequestId.current;
+
+    setIsRetryingTurn(true);
+    setError(null);
+
+    try {
+      const response = await retryConversation(
+        selectedConversationId,
+      );
+
+      if (requestId !== conversationRequestId.current) return;
+
+      applyRecoveryResult(response);
+
+      await refreshTranscript(
+        selectedConversationId,
+        requestId,
+      );
+
+      if (requestId !== conversationRequestId.current) return;
+
+      setApprovalDecisionToRetry(null);
+      setError(null);
+
+      await refreshConversations();
+    } catch (err) {
+      if (requestId !== conversationRequestId.current) return;
+
+      if (err instanceof ApiError && err.isRateLimited) {
+        // The backend has preserved the waiting_for_retry state.
+        setIsWaitingForRetry(true);
+        setRetryAfterAt(
+          calculateRetryDeadline(err.retryAfterSeconds),
+        );
+
+        const retryMessage =
+          err.retryAfterSeconds !== null
+            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
+            : "";
+
+        setError(
+          `The provider is still rate-limiting requests.${retryMessage}`,
+        );
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Could not retry the agent turn.",
+        );
+      }
+
+      await refreshConversations();
+    } finally {
+      if (requestId === conversationRequestId.current) {
+        setIsRetryingTurn(false);
+      }
     }
   }
 
@@ -423,7 +701,6 @@ export default function ChatPage() {
         setActiveApproval(null);
       }
 
-      // Reload the persisted transcript to avoid duplicate messages.
       if (selectedConversationId) {
         try {
           const updatedConversation = await getConversation(
@@ -448,13 +725,35 @@ export default function ChatPage() {
 
       await refreshConversations();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not process the approval decision. You can retry the same decision.",
-      );
+      if (err instanceof ApiError && err.isRateLimited) {
+        // The approval decision may already be persisted.
+        // The agent turn is now waiting for a provider retry.
+        setActiveApproval(null);
+        setApprovalDecisionToRetry(null);
+        setIsWaitingForRetry(true);
+        setRetryAfterAt(
+          calculateRetryDeadline(err.retryAfterSeconds),
+        );
 
-      setApprovalDecisionToRetry(decision);
+        const retryMessage =
+          err.retryAfterSeconds !== null
+            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
+            : "";
+
+        setError(
+          `Your approval decision was saved, but the assistant could not resume because the provider is rate-limiting requests.${retryMessage}`,
+        );
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Could not process the approval decision. You can retry the same decision.",
+        );
+
+        setApprovalDecisionToRetry(decision);
+      }
+
+      await refreshConversations();
     } finally {
       setIsDecidingApproval(false);
     }
@@ -467,6 +766,7 @@ export default function ChatPage() {
       isSending ||
       isLoadingConversation ||
       isRecoveringTurn ||
+      isRetryingTurn ||
       isDecidingApproval
     ) {
       return false;
@@ -490,13 +790,15 @@ export default function ChatPage() {
         setMessages([]);
         setActiveApproval(null);
         setApprovalDecisionToRetry(null);
-        setCanRetryRecovery(false);
+        setIsWaitingForRetry(false);
+        setRetryAfterAt(null);
         setError(null);
         setTotalConversations((current) =>
           Math.max(0, current - 1),
         );
         setIsLoadingConversation(false);
         setIsRecoveringTurn(false);
+        setIsRetryingTurn(false);
       }
 
       return true;
@@ -554,6 +856,7 @@ export default function ChatPage() {
       isSending ||
       isLoadingConversation ||
       isRecoveringTurn ||
+      isRetryingTurn ||
       isDecidingApproval
     ) {
       return;
@@ -565,18 +868,25 @@ export default function ChatPage() {
     setConversationId(undefined);
     setActiveApproval(null);
     setApprovalDecisionToRetry(null);
-    setCanRetryRecovery(false);
+    setIsWaitingForRetry(false);
+    setRetryAfterAt(null);
     setError(null);
     setIsLoadingConversation(false);
     setIsRecoveringTurn(false);
+    setIsRetryingTurn(false);
   }
 
   const chatDisabled =
     isSending ||
     isLoadingConversation ||
     isRecoveringTurn ||
+    isRetryingTurn ||
     isDecidingApproval ||
-    activeApproval !== null;
+    activeApproval !== null ||
+    isWaitingForRetry;
+
+  const formattedRetryDeadline =
+    formatRetryDeadline(retryAfterAt);
 
   return (
     <section className="chat-page">
@@ -593,6 +903,7 @@ export default function ChatPage() {
             isSending ||
             isLoadingConversation ||
             isRecoveringTurn ||
+            isRetryingTurn ||
             isDecidingApproval
           }
         >
@@ -646,6 +957,72 @@ export default function ChatPage() {
               <div className="chat-typing-indicator">
                 <Loader2 size={15} className="approval-spinner" />
                 Recovering your previous agent turn...
+              </div>
+            )}
+
+            {isRetryingTurn && (
+              <div className="chat-typing-indicator">
+                <Loader2 size={15} className="approval-spinner" />
+                Retrying your agent turn...
+              </div>
+            )}
+
+            {isWaitingForRetry && (
+              <div className="approval-card">
+                <div className="approval-card-header">
+                  <div className="approval-icon">
+                    <ShieldAlert size={20} />
+                  </div>
+
+                  <div>
+                    <h3>Assistant waiting to retry</h3>
+                    <p>
+                      The previous agent turn was preserved, but the
+                      AI provider temporarily rate-limited the request.
+                    </p>
+                  </div>
+                </div>
+
+                {formattedRetryDeadline ? (
+                  <p className="approval-warning">
+                    The server's retry deadline is{" "}
+                    <strong>{formattedRetryDeadline}</strong>.
+                  </p>
+                ) : (
+                  <p className="approval-warning">
+                    Waiting for a retry deadline from the server.
+                    Retry will become available when the deadline is known.
+                  </p>
+                )}
+
+                <div className="approval-actions">
+                  <button
+                    type="button"
+                    className="approval-approve-button"
+                    onClick={() => void handleRetryTurn()}
+                    disabled={
+                      isRetryingTurn ||
+                      isRecoveringTurn ||
+                      !isRetryDeadlineReached
+                    }
+                  >
+                    {isRetryingTurn ? (
+                      <Loader2
+                        size={16}
+                        className="approval-spinner"
+                      />
+                    ) : null}
+
+                    {isRetryDeadlineReached
+                      ? "Retry assistant turn"
+                      : "Waiting for retry deadline"}
+                  </button>
+                </div>
+
+                <p className="approval-processing">
+                  Retrying resumes the saved agent turn. It does not
+                  submit your original message as a new conversation.
+                </p>
               </div>
             )}
 
@@ -756,23 +1133,6 @@ export default function ChatPage() {
           {error && (
             <div className="chat-error" role="alert">
               <p>{error}</p>
-
-              {canRetryRecovery && conversationId && (
-                <button
-                  type="button"
-                  className="chat-new-button"
-                  onClick={() => void handleRetryRecovery()}
-                  disabled={isRecoveringTurn}
-                >
-                  {isRecoveringTurn ? (
-                    <Loader2
-                      size={15}
-                      className="approval-spinner"
-                    />
-                  ) : null}
-                  Retry recovery
-                </button>
-              )}
             </div>
           )}
 
@@ -781,6 +1141,13 @@ export default function ChatPage() {
               <p className="approval-composer-notice">
                 Resolve the pending approval before sending another
                 message in this conversation.
+              </p>
+            )}
+
+            {isWaitingForRetry && (
+              <p className="approval-composer-notice">
+                Retry or resolve the preserved agent turn before
+                sending another message in this conversation.
               </p>
             )}
 

@@ -2,6 +2,81 @@
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly retryAfterSeconds: number | null;
+  readonly responseBody: unknown;
+
+  constructor(
+    message: string,
+    status: number,
+    retryAfterSeconds: number | null = null,
+    responseBody: unknown = null,
+  ) {
+    super(message);
+
+    this.name = "ApiError";
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.responseBody = responseBody;
+  }
+
+  get isRateLimited(): boolean {
+    return this.status === 429;
+  }
+
+  get isRetryable(): boolean {
+    return this.status === 429 || this.status >= 500;
+  }
+}
+
+
+function extractErrorMessage(body: unknown): string | null {
+  if (!body || typeof body !== "object") {
+    return typeof body === "string" ? body : null;
+  }
+
+  const data = body as Record<string, unknown>;
+
+  if (typeof data.detail === "string") {
+    return data.detail;
+  }
+
+  if (typeof data.message === "string") {
+    return data.message;
+  }
+
+  if (
+    data.detail &&
+    typeof data.detail === "object" &&
+    "message" in data.detail &&
+    typeof (data.detail as Record<string, unknown>).message === "string"
+  ) {
+    return (data.detail as Record<string, string>).message;
+  }
+
+  return null;
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null;
+
+  const seconds = Number(value);
+
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds;
+  }
+
+  const retryDate = Date.parse(value);
+
+  if (Number.isNaN(retryDate)) {
+    return null;
+  }
+
+  return Math.max(0, Math.ceil((retryDate - Date.now()) / 1000));
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -17,28 +92,33 @@ async function request<T>(
       },
     });
   } catch {
-    throw new Error(
+    throw new ApiError(
       "Cannot connect to the PPA backend. Check that the API server is running.",
+      0,
     );
   }
 
   if (!response.ok) {
-    let detail = `Request failed (${response.status}).`;
+    let body: unknown = null;
 
     try {
-      const body = await response.json();
-
-      if (typeof body.detail === "string") {
-        detail = body.detail;
-      }
+      body = await response.json();
     } catch {
-      // Keep the default error message.
+      // The response may not contain JSON.
     }
 
-    throw new Error(detail);
+    const message =
+      extractErrorMessage(body) ??
+      `Request failed (${response.status}).`;
+
+    throw new ApiError(
+      message,
+      response.status,
+      parseRetryAfter(response.headers.get("Retry-After")),
+      body,
+    );
   }
 
-  // DELETE endpoints may return 204 without a response body.
   if (response.status === 204) {
     return undefined as T;
   }

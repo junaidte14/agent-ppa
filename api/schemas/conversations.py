@@ -59,7 +59,9 @@ class ConversationRecoveryResponse(BaseModel):
         "no_active_turn",
         "completed",
         "approval_required",
+        "waiting_for_retry",
     ]
 
     reply: str | None = None
     approval: ApprovalResponse | None = None
+    retry_after_at: datetime | None = None
