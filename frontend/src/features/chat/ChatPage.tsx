@@ -86,47 +86,29 @@ function toChatMessages(
  *   }
  * }
  */
-function getRateLimitDetails(error: ApiError): {
-  conversationId: string | null;
-  turnId: string | null;
-  message: string | null;
-} {
+
+function getRateLimitConversationId(
+  error: ApiError,
+): string | null {
   const body = error.responseBody;
 
   if (!body || typeof body !== "object") {
-    return {
-      conversationId: null,
-      turnId: null,
-      message: null,
-    };
+    return null;
   }
 
   const detail = (body as Record<string, unknown>).detail;
 
   if (!detail || typeof detail !== "object") {
-    return {
-      conversationId: null,
-      turnId: null,
-      message: null,
-    };
+    return null;
   }
 
-  const data = detail as Record<string, unknown>;
+  const conversationId = (
+    detail as Record<string, unknown>
+  ).conversation_id;
 
-  return {
-    conversationId:
-      typeof data.conversation_id === "string"
-        ? data.conversation_id
-        : null,
-    turnId:
-      typeof data.turn_id === "string"
-        ? data.turn_id
-        : null,
-    message:
-      typeof data.message === "string"
-        ? data.message
-        : null,
-  };
+  return typeof conversationId === "string"
+    ? conversationId
+    : null;
 }
 
 function calculateRetryDeadline(
@@ -409,16 +391,11 @@ export default function ChatPage() {
       if (requestId !== conversationRequestId.current) return;
 
       if (err instanceof ApiError && err.isRateLimited) {
-        // Recovery encountered another provider rate limit.
-        // The backend preserves the turn in waiting_for_retry.
         setIsWaitingForRetry(true);
         setRetryAfterAt(
           calculateRetryDeadline(err.retryAfterSeconds),
         );
 
-        setError(
-          "The agent turn has been preserved, but the provider is still rate-limiting requests.",
-        );
       } else {
         setError(
           err instanceof Error
@@ -538,13 +515,7 @@ export default function ChatPage() {
       await refreshConversations();
     } catch (err) {
       if (err instanceof ApiError && err.isRateLimited) {
-        const details = getRateLimitDetails(err);
-
-        // For a first message, the server created the conversation
-        // before the provider rate limit occurred. Recover its ID
-        // from the structured 429 response.
-        const preservedConversationId =
-          details.conversationId ?? conversationId;
+        const preservedConversationId = getRateLimitConversationId(err) ?? conversationId;
 
         if (preservedConversationId) {
           setConversationId(preservedConversationId);
@@ -568,14 +539,6 @@ export default function ChatPage() {
           );
         }
 
-        const retryMessage =
-          err.retryAfterSeconds !== null
-            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
-            : "";
-
-        setError(
-          `${details.message ?? "The AI provider is temporarily rate-limiting requests. Your conversation has been preserved."}${retryMessage}`,
-        );
       } else {
         setError(
           err instanceof Error
@@ -637,14 +600,6 @@ export default function ChatPage() {
           calculateRetryDeadline(err.retryAfterSeconds),
         );
 
-        const retryMessage =
-          err.retryAfterSeconds !== null
-            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
-            : "";
-
-        setError(
-          `The provider is still rate-limiting requests.${retryMessage}`,
-        );
       } else {
         setError(
           err instanceof Error
@@ -733,15 +688,6 @@ export default function ChatPage() {
         setIsWaitingForRetry(true);
         setRetryAfterAt(
           calculateRetryDeadline(err.retryAfterSeconds),
-        );
-
-        const retryMessage =
-          err.retryAfterSeconds !== null
-            ? ` Try again in approximately ${err.retryAfterSeconds} seconds.`
-            : "";
-
-        setError(
-          `Your approval decision was saved, but the assistant could not resume because the provider is rate-limiting requests.${retryMessage}`,
         );
       } else {
         setError(
@@ -975,25 +921,17 @@ export default function ChatPage() {
                   </div>
 
                   <div>
-                    <h3>Assistant waiting to retry</h3>
+                    <h3>Provider rate limit</h3>
+
                     <p>
-                      The previous agent turn was preserved, but the
-                      AI provider temporarily rate-limited the request.
+                      {!formattedRetryDeadline
+                        ? "Your saved turn is safe. Waiting for the server to provide a retry time."
+                        : isRetryDeadlineReached
+                          ? "Retry is available now. Your saved turn is ready to resume."
+                          : `Your saved turn is safe. Retry becomes available at ${formattedRetryDeadline}.`}
                     </p>
                   </div>
                 </div>
-
-                {formattedRetryDeadline ? (
-                  <p className="approval-warning">
-                    The server's retry deadline is{" "}
-                    <strong>{formattedRetryDeadline}</strong>.
-                  </p>
-                ) : (
-                  <p className="approval-warning">
-                    Waiting for a retry deadline from the server.
-                    Retry will become available when the deadline is known.
-                  </p>
-                )}
 
                 <div className="approval-actions">
                   <button
@@ -1006,23 +944,17 @@ export default function ChatPage() {
                       !isRetryDeadlineReached
                     }
                   >
-                    {isRetryingTurn ? (
-                      <Loader2
-                        size={16}
-                        className="approval-spinner"
-                      />
-                    ) : null}
+                    {isRetryingTurn && (
+                      <Loader2 size={16} className="approval-spinner" />
+                    )}
 
-                    {isRetryDeadlineReached
-                      ? "Retry assistant turn"
-                      : "Waiting for retry deadline"}
+                    {isRetryingTurn
+                      ? "Resuming..."
+                      : isRetryDeadlineReached
+                        ? "Resume saved turn"
+                        : "Waiting for retry time"}
                   </button>
                 </div>
-
-                <p className="approval-processing">
-                  Retrying resumes the saved agent turn. It does not
-                  submit your original message as a new conversation.
-                </p>
               </div>
             )}
 
@@ -1141,13 +1073,6 @@ export default function ChatPage() {
               <p className="approval-composer-notice">
                 Resolve the pending approval before sending another
                 message in this conversation.
-              </p>
-            )}
-
-            {isWaitingForRetry && (
-              <p className="approval-composer-notice">
-                Retry or resolve the preserved agent turn before
-                sending another message in this conversation.
               </p>
             )}
 
