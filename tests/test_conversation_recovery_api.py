@@ -16,11 +16,22 @@ class FakeTurnService:
     def __init__(self, active_turn=None):
         self.active_turn = active_turn
         self.get_active_calls = 0
+        self.get_turn_calls = []
 
     def get_active_turn(self, conversation_id):
         self.get_active_calls += 1
         return self.active_turn
 
+    def get_turn(self, turn_id):
+        self.get_turn_calls.append(turn_id)
+
+        if (
+            self.active_turn is not None
+            and self.active_turn["id"] == str(turn_id)
+        ):
+            return self.active_turn
+
+        return None
 
 class FakeExecutionService:
     def __init__(
@@ -224,14 +235,20 @@ def test_recovery_returns_waiting_for_retry(
         status="waiting_for_retry",
     )
 
-    retry_after_at = datetime.now(timezone.utc)
+    retry_after_at = datetime(
+        2026, 11, 29, 23, 30, 0, tzinfo=timezone.utc
+    )
+
+    # Simulate the timestamp already persisted in PostgreSQL.
+    turn["retry_after_at"] = retry_after_at
 
     service = FakeExecutionService(
         active_turn=turn,
         recovery_result={
+            # Deliberately omit retry_after_at here.
+            # The route must retrieve it from the persisted turn.
             "status": "waiting_for_retry",
             "turn_id": turn["id"],
-            "retry_after_at": retry_after_at,
         },
     )
     install_execution_service(app, service)
@@ -246,11 +263,18 @@ def test_recovery_returns_waiting_for_retry(
 
     assert body["status"] == "waiting_for_retry"
     assert body["turn_id"] == turn["id"]
-    assert body["retry_after_at"] is not None
+
+    assert body["retry_after_at"] == (
+        retry_after_at.isoformat().replace("+00:00", "Z")
+    ) or body["retry_after_at"] == retry_after_at.isoformat()
+
+    # Confirm the route retrieved the persisted turn.
+    assert service.turn_service.get_turn_calls == [
+        UUID(turn["id"])
+    ]
 
     # Recovery must not initiate an explicit retry.
     assert service.retried_turn_ids == []
-
 
 def test_recovery_rejects_nonexistent_conversation(
     app,

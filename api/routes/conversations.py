@@ -199,6 +199,21 @@ def recover_conversation(
                 current_turn_id
             )
 
+            # The recovery result may contain only the turn status.
+            # Read the persisted deadline from PostgreSQL instead.
+            if result.get("status") == "waiting_for_retry":
+                latest_turn = turn_service.get_turn(current_turn_id)
+
+                if latest_turn is None:
+                    raise AgentTurnNotFoundError(
+                        "The agent turn disappeared during recovery."
+                    )
+
+                result = {
+                    **result,
+                    "retry_after_at": latest_turn.get("retry_after_at"),
+                }
+
         except LLMRateLimitError as error:
             logger.warning(
                 "LLM rate limit while recovering conversation %s, turn %s: %s",
