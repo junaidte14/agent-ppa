@@ -10,6 +10,15 @@ from services.agent_event_service import AgentEventService
 from services.agent_turn_service import AgentTurnService
 from services.conversation_service import ConversationService
 
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api.dependencies.chat import get_agent_execution_service
+from api.routes import activity as activity_route
+
 
 @pytest.fixture
 def activity_context():
@@ -224,3 +233,388 @@ def test_list_events_by_turn_and_conversation(activity_context):
     }
 
     assert retrieved_types == set(event_types)
+
+
+
+# ---------------------------------------------------------
+# Activity API tests
+# ---------------------------------------------------------
+
+
+class FakeActivityService:
+    """Fake event service for testing the Activity API layer."""
+
+    def __init__(self):
+        self.calls = []
+
+    @staticmethod
+    def make_event(
+        event_type="tool_execution_completed",
+        conversation_id=None,
+        agent_turn_id=None,
+    ):
+        return {
+            "id": str(uuid4()),
+            "event_id": str(uuid4()),
+            "agent_turn_id": (
+                str(agent_turn_id) if agent_turn_id else None
+            ),
+            "conversation_id": (
+                str(conversation_id) if conversation_id else None
+            ),
+            "event_type": event_type,
+            "event_status": "success",
+            "tool_name": "notes.create",
+            "tool_call_id": "call_123",
+            "event_data": {"note_id": "note-123"},
+            "duration_ms": 125,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def list_recent_events(self, limit=100, offset=0):
+        self.calls.append(("recent", limit, offset))
+
+        return {
+            "events": [
+                self.make_event("tool_execution_completed"),
+                self.make_event("turn_completed"),
+            ],
+            "total": 2,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def list_conversation_events(
+        self,
+        conversation_id,
+        limit=100,
+        offset=0,
+    ):
+        self.calls.append(
+            ("conversation", conversation_id, limit, offset)
+        )
+
+        return {
+            "events": [
+                self.make_event(
+                    conversation_id=conversation_id
+                )
+            ],
+            "total": 1,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def list_turn_events(
+        self,
+        agent_turn_id,
+        limit=100,
+        offset=0,
+    ):
+        self.calls.append(
+            ("turn", agent_turn_id, limit, offset)
+        )
+
+        return {
+            "events": [
+                self.make_event(
+                    agent_turn_id=agent_turn_id
+                )
+            ],
+            "total": 1,
+            "limit": limit,
+            "offset": offset,
+        }
+
+
+class FakeActivityTurnService:
+    def __init__(self, turn_id):
+        self.turn_id = turn_id
+        self.get_turn_calls = []
+
+    def get_turn(self, requested_id):
+        self.get_turn_calls.append(requested_id)
+
+        if requested_id == self.turn_id:
+            return {"id": str(self.turn_id)}
+
+        return None
+
+
+@pytest.fixture
+def activity_api_context(monkeypatch):
+    conversation_id = uuid4()
+    turn_id = uuid4()
+
+    event_service = FakeActivityService()
+    turn_service = FakeActivityTurnService(turn_id)
+
+    execution_service = SimpleNamespace(
+        turn_service=turn_service
+    )
+
+    application = FastAPI()
+    application.include_router(activity_route.router)
+
+    monkeypatch.setattr(
+        activity_route,
+        "agent_event_service",
+        event_service,
+    )
+
+    monkeypatch.setattr(
+        activity_route.conversation_service,
+        "get_conversation",
+        lambda requested_id: (
+            {"id": str(conversation_id)}
+            if requested_id == conversation_id
+            else None
+        ),
+    )
+
+    application.dependency_overrides[
+        get_agent_execution_service
+    ] = lambda: execution_service
+
+    with TestClient(application) as client:
+        yield {
+            "client": client,
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "event_service": event_service,
+            "turn_service": turn_service,
+        }
+
+    application.dependency_overrides.clear()
+
+
+def test_global_activity_endpoint(activity_api_context):
+    context = activity_api_context
+
+    response = context["client"].get("/api/activity")
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["total"] == 2
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert len(body["events"]) == 2
+
+    assert body["events"][0]["event_type"] == (
+        "tool_execution_completed"
+    )
+    assert body["events"][1]["event_type"] == "turn_completed"
+
+    assert context["event_service"].calls == [
+        ("recent", 50, 0)
+    ]
+
+
+def test_global_activity_supports_pagination(activity_api_context):
+    context = activity_api_context
+
+    response = context["client"].get(
+        "/api/activity?limit=10&offset=20"
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["limit"] == 10
+    assert body["offset"] == 20
+
+    assert context["event_service"].calls == [
+        ("recent", 10, 20)
+    ]
+
+
+def test_conversation_activity_endpoint(activity_api_context):
+    context = activity_api_context
+    conversation_id = context["conversation_id"]
+
+    response = context["client"].get(
+        f"/api/conversations/{conversation_id}/activity"
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["total"] == 1
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert body["events"][0]["conversation_id"] == str(
+        conversation_id
+    )
+
+    assert context["event_service"].calls == [
+        ("conversation", conversation_id, 50, 0)
+    ]
+
+
+def test_conversation_activity_supports_pagination(
+    activity_api_context,
+):
+    context = activity_api_context
+    conversation_id = context["conversation_id"]
+
+    response = context["client"].get(
+        f"/api/conversations/{conversation_id}/activity"
+        "?limit=5&offset=10"
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["limit"] == 5
+    assert body["offset"] == 10
+
+    assert context["event_service"].calls == [
+        ("conversation", conversation_id, 5, 10)
+    ]
+
+
+def test_conversation_activity_returns_404_for_missing_conversation(
+    activity_api_context,
+):
+    context = activity_api_context
+    missing_id = uuid4()
+
+    response = context["client"].get(
+        f"/api/conversations/{missing_id}/activity"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Conversation not found."
+
+    # Event retrieval must not happen for a missing conversation.
+    assert context["event_service"].calls == []
+
+
+def test_agent_turn_activity_endpoint(activity_api_context):
+    context = activity_api_context
+    turn_id = context["turn_id"]
+
+    response = context["client"].get(
+        f"/api/agent-turns/{turn_id}/activity"
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["total"] == 1
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert body["events"][0]["agent_turn_id"] == str(turn_id)
+
+    assert context["turn_service"].get_turn_calls == [turn_id]
+
+    assert context["event_service"].calls == [
+        ("turn", turn_id, 50, 0)
+    ]
+
+
+def test_agent_turn_activity_supports_pagination(
+    activity_api_context,
+):
+    context = activity_api_context
+    turn_id = context["turn_id"]
+
+    response = context["client"].get(
+        f"/api/agent-turns/{turn_id}/activity"
+        "?limit=10&offset=15"
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["limit"] == 10
+    assert body["offset"] == 15
+
+    assert context["event_service"].calls == [
+        ("turn", turn_id, 10, 15)
+    ]
+
+
+def test_agent_turn_activity_returns_404_for_missing_turn(
+    activity_api_context,
+):
+    context = activity_api_context
+    missing_id = uuid4()
+
+    response = context["client"].get(
+        f"/api/agent-turns/{missing_id}/activity"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Agent turn not found."
+
+    # Event retrieval must not happen for a missing turn.
+    assert context["event_service"].calls == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?limit=0",
+        "?limit=101",
+        "?offset=-1",
+    ],
+)
+def test_global_activity_rejects_invalid_pagination(
+    activity_api_context,
+    query,
+):
+    response = activity_api_context["client"].get(
+        f"/api/activity{query}"
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?limit=0",
+        "?limit=101",
+        "?offset=-1",
+    ],
+)
+def test_conversation_activity_rejects_invalid_pagination(
+    activity_api_context,
+    query,
+):
+    conversation_id = activity_api_context["conversation_id"]
+
+    response = activity_api_context["client"].get(
+        f"/api/conversations/{conversation_id}/activity{query}"
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?limit=0",
+        "?limit=101",
+        "?offset=-1",
+    ],
+)
+def test_agent_turn_activity_rejects_invalid_pagination(
+    activity_api_context,
+    query,
+):
+    turn_id = activity_api_context["turn_id"]
+
+    response = activity_api_context["client"].get(
+        f"/api/agent-turns/{turn_id}/activity{query}"
+    )
+
+    assert response.status_code == 422
