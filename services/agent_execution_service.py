@@ -2,8 +2,16 @@
 import json
 import hashlib
 from typing import Any
-from uuid import UUID
+from time import perf_counter
+from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from datetime import datetime, timedelta, timezone
+import logging
+from time import perf_counter
+
+from services.agent_event_service import (
+    AgentEventService,
+    agent_event_service,
+)
 
 from llm_interface import LLMClient, LLMRateLimitError
 from prompts import SYSTEM_PROMPT
@@ -36,6 +44,7 @@ from services.idempotency_service import (
 
 MAX_TOOL_ROUNDS = 5
 LEASE_DURATION_SECONDS = 60
+logger = logging.getLogger(__name__)
 
 
 class AgentExecutionError(Exception):
@@ -77,6 +86,7 @@ class AgentExecutionService:
         tool_definitions: list[dict[str, Any]] | None = None,
         policy: ToolPolicy = DEFAULT_TOOL_POLICY,
         system_prompt: str = SYSTEM_PROMPT,
+        event_service_instance: AgentEventService = agent_event_service,
     ):
         self.llm = llm
         self.turn_service = turn_service
@@ -93,11 +103,20 @@ class AgentExecutionService:
 
         self.policy = policy
         self.system_prompt = system_prompt
+        self.event_service = event_service_instance
 
+    @staticmethod
+    def _approval_event_id(
+        approval_id: str,
+        event_type: str,
+    ) -> UUID:
+        return uuid5(
+            NAMESPACE_URL,
+            f"agent-ppa:approval:{approval_id}:{event_type}",
+        )
     # ---------------------------------------------------------
     # State helpers
     # ---------------------------------------------------------
-
     @staticmethod
     def _initial_state() -> dict[str, Any]:
         return {
@@ -261,6 +280,59 @@ class AgentExecutionService:
             *state["messages"],
         ]
 
+    def _record_event(
+        self,
+        turn_id: UUID,
+        event_type: str,
+        state: dict[str, Any] | None = None,
+        event_status: str | None = None,
+        tool_name: str | None = None,
+        tool_call_id: str | None = None,
+        event_data: dict[str, Any] | None = None,
+        duration_ms: int | None = None,
+        event_id: UUID | None = None,
+    ) -> None:
+        """
+        Best-effort Activity recording.
+
+        Observability failures must never change agent execution behavior.
+        """
+
+        try:
+            conversation_id = None
+
+            if state is not None:
+                conversation_id = state.get("conversation_id")
+
+            if conversation_id is None:
+                turn = self.turn_service.get_turn(turn_id)
+
+                if turn is not None:
+                    conversation_id = turn.get("conversation_id")
+
+            self.event_service.record_event(
+                event_id=event_id,
+                agent_turn_id=turn_id,
+                conversation_id=(
+                    UUID(str(conversation_id))
+                    if conversation_id is not None
+                    else None
+                ),
+                event_type=event_type,
+                event_status=event_status,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                event_data=event_data or {},
+                duration_ms=duration_ms,
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to record agent event: %s (turn_id=%s)",
+                event_type,
+                turn_id,
+            )
+
     # ---------------------------------------------------------
     # Turn creation
     # ---------------------------------------------------------
@@ -285,6 +357,7 @@ class AgentExecutionService:
             )
 
         state = self._initial_state()
+        state["conversation_id"] = str(conversation_id)
 
         for message in prior_messages:
             if not isinstance(message, dict):
@@ -319,6 +392,13 @@ class AgentExecutionService:
                 state=state,
                 messages_to_persist=[user_message_data],
                 message_keys=["user:first"],
+            )
+
+            self._record_event(
+                turn_id=turn_id,
+                event_type="turn_started",
+                state=state,
+                event_status="started",
             )
 
             return self._drive_turn(
@@ -361,10 +441,40 @@ class AgentExecutionService:
                     state,
                 )
 
+            request_started_at = perf_counter()
+            self._record_event(
+                turn_id=turn_id,
+                event_type="llm_request_started",
+                state=state,
+                event_status="started",
+                event_data={
+                    "round_number": state["round_number"],
+                },
+            )
+
             try:
                 response = self.llm.complete_with_tools(
                     messages=self._build_messages(state),
                     tools=self.tool_definitions,
+                )
+
+                request_duration_ms = int(
+                    (perf_counter() - request_started_at) * 1000
+                )
+
+                self._record_event(
+                    turn_id=turn_id,
+                    event_type="llm_response_received",
+                    state=state,
+                    event_status="received",
+                    event_data={
+                        "round_number": state["round_number"],
+                        "has_tool_calls": (
+                            isinstance(response, dict)
+                            and bool(response.get("tool_calls"))
+                        ),
+                    },
+                    duration_ms=request_duration_ms,
                 )
 
             except LLMRateLimitError as error:
@@ -398,6 +508,21 @@ class AgentExecutionService:
                         "The LLM was rate-limited, but the agent turn "
                         "could not be paused for retry."
                     )
+
+                self._record_event(
+                    turn_id=turn_id,
+                    event_type="retry_scheduled",
+                    state=state,
+                    event_status="scheduled",
+                    event_data={
+                        "reason": "llm_rate_limit",
+                        "retry_after_at": (
+                            retry_after_at.isoformat()
+                            if retry_after_at is not None
+                            else None
+                        ),
+                    },
+                )
 
                 error.turn_id = str(turn_id)
                 raise
@@ -440,6 +565,13 @@ class AgentExecutionService:
 
                 self.turn_service.complete_turn(turn_id)
 
+                self._record_event(
+                    turn_id=turn_id,
+                    event_type="turn_completed",
+                    state=state,
+                    event_status="completed",
+                )
+
                 return {
                     "status": "completed",
                     "turn_id": str(turn_id),
@@ -474,6 +606,13 @@ class AgentExecutionService:
 
         self.turn_service.complete_turn(turn_id)
 
+        self._record_event(
+            turn_id=turn_id,
+            event_type="turn_completed",
+            state=state,
+            event_status="completed",
+        )
+
         return {
             "status": "completed",
             "turn_id": str(turn_id),
@@ -500,14 +639,16 @@ class AgentExecutionService:
 
         if tool is None:
             return None, None, {
-                "error": f"Unknown tool: {tool_name}"
+                "error": f"Unknown tool: {tool_name}",
+                "reason": "unknown_tool",
             }
 
         if not self.policy.is_allowed(tool.required_permission):
             return None, None, {
                 "error": (
                     f"Permission denied: {tool.required_permission}"
-                )
+                ),
+                "reason": "permission_denied",
             }
 
         try:
@@ -534,7 +675,8 @@ class AgentExecutionService:
 
         except Exception as exc:
             return None, None, {
-                "error": f"Invalid tool arguments: {str(exc)}"
+                "error": f"Invalid tool arguments: {str(exc)}",
+                "reason": "invalid_arguments",
             }
 
     # ---------------------------------------------------------
@@ -556,6 +698,20 @@ class AgentExecutionService:
                 self._tool_call_parts(tool_call)
             )
 
+            # Record the tool call proposed by the LLM.
+            self._record_event(
+                turn_id=turn_id,
+                event_type="tool_call_proposed",
+                state=state,
+                event_status="proposed",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                event_data={
+                    "round_number": state["round_number"],
+                    "tool_index": index,
+                },
+            )
+
             tool, native_arguments, json_arguments = (
                 self._prepare_tool(
                     tool_name,
@@ -568,6 +724,21 @@ class AgentExecutionService:
                     json_arguments.get("error", "Invalid tool call.")
                     if json_arguments is not None
                     else "Invalid tool call."
+                )
+
+                self._record_event(
+                    turn_id=turn_id,
+                    event_type="tool_call_rejected",
+                    state=state,
+                    event_status="rejected",
+                    tool_name=tool_name,
+                    tool_call_id=call_id,
+                    event_data={
+                        "reason": json_arguments.get(
+                            "reason",
+                            "tool_call_rejected",
+                        ),
+                    },
                 )
 
                 result = self._tool_error_result(
@@ -583,12 +754,36 @@ class AgentExecutionService:
                 )
                 continue
 
+            self._record_event(
+                turn_id=turn_id,
+                event_type="tool_call_validated",
+                state=state,
+                event_status="validated",
+                tool_name=tool.name,
+                tool_call_id=call_id,
+                event_data={
+                    "requires_approval": tool.requires_approval,
+                },
+            )
+
             precheck_result = self._check_tool_pre_execution(
                 tool,
                 native_arguments,
             )
 
             if precheck_result is not None:
+                self._record_event(
+                    turn_id=turn_id,
+                    event_type="tool_call_rejected",
+                    state=state,
+                    event_status="rejected",
+                    tool_name=tool.name,
+                    tool_call_id=call_id,
+                    event_data={
+                        "reason": "pre_execution_check_failed",
+                    },
+                )
+
                 result = {
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -618,6 +813,7 @@ class AgentExecutionService:
                 )
 
             result = self._execute_idempotent_tool(
+                turn_id=turn_id,
                 call_id=call_id,
                 tool=tool,
                 native_arguments=native_arguments,
@@ -651,6 +847,7 @@ class AgentExecutionService:
 
     def _execute_idempotent_tool(
         self,
+        turn_id: UUID,
         call_id: str,
         tool: Tool,
         native_arguments: dict[str, Any],
@@ -693,20 +890,27 @@ class AgentExecutionService:
                 "Tool execution was not claimed successfully.",
             )
 
+        execution_started_at = perf_counter()
+
+        self._record_event(
+            turn_id=turn_id,
+            event_type="tool_execution_started",
+            tool_name=tool.name,
+            tool_call_id=call_id,
+            event_status="started",
+        )
+
+        # Execute the tool.
         try:
-            result = tool.execute_validated(
-                native_arguments
-            )
+            result = tool.execute_validated(native_arguments)
 
             if not isinstance(result, str):
                 raise TypeError(
                     "Tool execution must return a string."
                 )
 
-        except Exception as exc:
-            error_result = (
-                f"Tool execution failed: {str(exc)}"
-            )
+        except Exception:
+            error_result = "Tool execution failed."
 
             try:
                 finalized = self.idempotency_service.finish(
@@ -717,6 +921,25 @@ class AgentExecutionService:
                 )
             except Exception:
                 finalized = False
+
+            self._record_event(
+                turn_id=turn_id,
+                event_type="tool_execution_failed",
+                tool_name=tool.name,
+                tool_call_id=call_id,
+                event_status=(
+                    "failed" if finalized else "uncertain"
+                ),
+                event_data={
+                    "outcome": (
+                        "failed" if finalized else "uncertain"
+                    ),
+                    "finalization_persisted": finalized,
+                },
+                duration_ms=int(
+                    (perf_counter() - execution_started_at) * 1000
+                ),
+            )
 
             if not finalized:
                 return self._tool_error_result(
@@ -735,6 +958,7 @@ class AgentExecutionService:
                 error_result,
             )
 
+        # Persist successful execution.
         try:
             finalized = self.idempotency_service.finish(
                 idempotency_key=call_id,
@@ -745,7 +969,25 @@ class AgentExecutionService:
         except Exception:
             finalized = False
 
+        duration_ms = int(
+            (perf_counter() - execution_started_at) * 1000
+        )
+
         if not finalized:
+            self._record_event(
+                turn_id=turn_id,
+                event_type="tool_execution_failed",
+                tool_name=tool.name,
+                tool_call_id=call_id,
+                event_status="uncertain",
+                event_data={
+                    "outcome": "uncertain",
+                    "reason": "completion_finalization_failed",
+                    "finalization_persisted": False,
+                },
+                duration_ms=duration_ms,
+            )
+
             return self._tool_error_result(
                 call_id,
                 tool.name,
@@ -755,6 +997,15 @@ class AgentExecutionService:
                     "requires recovery before it can be retried."
                 ),
             )
+
+        self._record_event(
+            turn_id=turn_id,
+            event_type="tool_execution_completed",
+            tool_name=tool.name,
+            tool_call_id=call_id,
+            event_status="completed",
+            duration_ms=duration_ms,
+        )
 
         return {
             "role": "tool",
@@ -884,6 +1135,19 @@ class AgentExecutionService:
             state,
         )
 
+        self._record_event(
+            turn_id=turn_id,
+            event_type="approval_requested",
+            state=state,
+            event_status="pending",
+            tool_name=tool_name,
+            tool_call_id=call_id,
+            event_id=self._approval_event_id(
+                approval["id"],
+                "approval_requested",
+            ),
+        )
+
         return {
             "status": "approval_required",
             "turn_id": str(turn_id),
@@ -900,14 +1164,31 @@ class AgentExecutionService:
         decision: str,
     ) -> dict[str, Any]:
         """
-        Persist the human decision.
-
-        Execution is intentionally separate. The frontend can call
-        resume_after_approval after receiving this successful result.
+        Persist the human decision and record its Activity event.
+        Tool execution remains a separate operation.
         """
+
         approval = self.approval_service.decide_approval(
             approval_id=approval_id,
             decision=decision,
+        )
+
+        event_type = (
+            "approval_approved"
+            if decision == "approved"
+            else "approval_rejected"
+        )
+
+        self._record_event(
+            turn_id=UUID(approval["agent_turn_id"]),
+            event_type=event_type,
+            event_status=decision,
+            tool_name=approval["tool_name"],
+            tool_call_id=approval["idempotency_key"],
+            event_id=self._approval_event_id(
+                approval["id"],
+                event_type,
+            ),
         )
 
         return {
@@ -1048,6 +1329,7 @@ class AgentExecutionService:
 
                     else:
                         result = self._execute_idempotent_tool(
+                            turn_id=turn_id,
                             call_id=call_id,
                             tool=tool,
                             native_arguments=native_arguments,
@@ -1157,6 +1439,8 @@ class AgentExecutionService:
                 "Only a turn waiting for retry can be retried."
             )
 
+        retry_after_at = turn.get("retry_after_at")
+
         resumed = self.turn_service.resume_after_retry(
             turn_id=turn_id,
         )
@@ -1166,8 +1450,26 @@ class AgentExecutionService:
                 "The agent turn could not be resumed for retry."
             )
 
-        return self.recover_turn(turn_id)
+        self._record_event(
+            turn_id=turn_id,
+            event_type="retry_started",
+            state=turn["execution_state"],
+            event_status="started",
+            event_data={
+                "retry_after_at": (
+                    retry_after_at.isoformat()
+                    if hasattr(retry_after_at, "isoformat")
+                    else retry_after_at
+                ),
+            },
+            event_id=uuid5(
+                NAMESPACE_URL,
+                f"agent-ppa:retry:{turn_id}:{retry_after_at}",
+            ),
+        )
 
+        return self.recover_turn(turn_id)
+        
     # ---------------------------------------------------------
     # Recovery entry point
     # ---------------------------------------------------------
@@ -1203,6 +1505,80 @@ class AgentExecutionService:
             )
 
     def recover_turn(
+        self,
+        turn_id: UUID,
+    ) -> dict[str, Any]:
+
+        turn = self.turn_service.get_turn(turn_id)
+
+        if turn is None:
+            raise AgentTurnNotFoundError(
+                "Agent turn does not exist."
+            )
+
+        # Waiting for retry is inspection only.
+        # No recovery execution is taking place.
+        if turn["status"] == "waiting_for_retry":
+            return self._recover_turn_internal(turn_id)
+
+        # Terminal or unsupported states do not need recovery events.
+        if turn["status"] not in {
+            "running",
+            "ready",
+            "waiting_for_approval",
+        }:
+            return self._recover_turn_internal(turn_id)
+
+        recovery_id = uuid4()
+        started_at = perf_counter()
+
+        self._record_event(
+            turn_id=turn_id,
+            event_type="recovery_started",
+            state=turn["execution_state"],
+            event_status="started",
+            event_data={
+                "recovery_id": str(recovery_id),
+            },
+            event_id=uuid5(
+                NAMESPACE_URL,
+                f"agent-ppa:recovery:{recovery_id}:started",
+            ),
+        )
+
+        # If this raises an exception, the started event remains.
+        # This is useful evidence of an interrupted recovery.
+        result = self._recover_turn_internal(turn_id)
+
+        result_status = result.get("status")
+
+        # A recovery that leaves the turn waiting for a human
+        # or an explicit retry has not completed its work.
+        if result_status not in {
+            "approval_required",
+            "waiting_for_retry",
+        }:
+            self._record_event(
+                turn_id=turn_id,
+                event_type="recovery_completed",
+                state=turn["execution_state"],
+                event_status="completed",
+                event_data={
+                    "recovery_id": str(recovery_id),
+                    "result_status": result_status,
+                },
+                duration_ms=int(
+                    (perf_counter() - started_at) * 1000
+                ),
+                event_id=uuid5(
+                    NAMESPACE_URL,
+                    f"agent-ppa:recovery:{recovery_id}:completed",
+                ),
+            )
+
+        return result
+
+    def _recover_turn_internal(
         self,
         turn_id: UUID,
     ) -> dict[str, Any]:

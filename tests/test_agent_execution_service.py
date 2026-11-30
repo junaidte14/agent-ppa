@@ -328,7 +328,44 @@ class FakeIdempotencyService:
 
         return True
 
+class FakeEventService:
+    def __init__(self):
+        self.events = []
+        self.fail_event_types = set()
 
+    def record_event(self, **kwargs):
+        event_type = kwargs["event_type"]
+
+        if event_type in self.fail_event_types:
+            raise RuntimeError(
+                f"Simulated event recording failure: {event_type}"
+            )
+
+        event_id = kwargs.get("event_id")
+
+        if event_id is not None:
+            existing = next(
+                (
+                    event
+                    for event in self.events
+                    if event.get("event_id") == event_id
+                ),
+                None,
+            )
+
+            if existing is not None:
+                return {
+                    "event_id": str(event_id),
+                    "created": False,
+                }
+
+        self.events.append(deepcopy(kwargs))
+
+        return {
+            "event_id": str(event_id) if event_id else str(uuid4()),
+            "created": True,
+        }
+    
 def make_service(
     responses,
     tools,
@@ -341,6 +378,8 @@ def make_service(
 
     approval = FakeApprovalService(turn_service)
     idempotency = FakeIdempotencyService()
+
+    event_service = FakeEventService()
 
     permissions = (
         allowed_permissions
@@ -357,6 +396,7 @@ def make_service(
         approval_service_instance=approval,
         conversation_service_instance=Mock(),
         idempotency_service_instance=idempotency,
+        event_service_instance=event_service,
         tool_registry=tools,
         tool_definitions=[],
         policy=ToolPolicy(
@@ -871,6 +911,44 @@ def test_invalid_arguments_do_not_claim_or_execute():
     assert result["status"] == "completed"
     assert tool.executions == 0
     assert idempotency.executions_claimed == []
+
+    rejected_event = next(
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "tool_call_rejected"
+    )
+
+    assert rejected_event["event_data"]["reason"] == "invalid_arguments"
+
+def test_unknown_tool_records_safe_rejection_reason():
+    service, conversation_id, _, _, _, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    "call_unknown",
+                    "notes:unknown",
+                )
+            ),
+            assistant_reply(),
+        ],
+        {},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Use an unknown tool.",
+    )
+
+    assert result["status"] == "completed"
+    assert idempotency.executions_claimed == []
+
+    rejected_event = next(
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "tool_call_rejected"
+    )
+
+    assert rejected_event["event_data"]["reason"] == "unknown_tool"
 
 
 # ---------------------------------------------------------
@@ -1545,3 +1623,478 @@ def test_recover_running_turn_recreates_missing_approval():
     assert len(approvals.approvals) == 1
     assert tool.executions == 0
     assert idempotency.executions_claimed == []
+
+
+def test_successful_tool_records_execution_events():
+    tool = FakeTool(
+        name="notes:create",
+        result="Note created.",
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_activity_success", "notes:create")
+            ),
+            assistant_reply("Done."),
+        ],
+        {"notes:create": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Create a note.",
+    )
+
+    assert result["status"] == "completed"
+
+    events = service.event_service.events
+    event_types = [event["event_type"] for event in events]
+
+    assert "tool_call_proposed" in event_types
+    assert "tool_call_validated" in event_types
+    assert "tool_execution_started" in event_types
+    assert "tool_execution_completed" in event_types
+
+    assert event_types.index("tool_call_proposed") < (
+        event_types.index("tool_call_validated")
+    )
+
+    assert event_types.index("tool_call_validated") < (
+        event_types.index("tool_execution_started")
+    )
+
+    assert event_types.index("tool_execution_started") < (
+        event_types.index("tool_execution_completed")
+    )
+
+    completed_event = next(
+        event
+        for event in events
+        if event["event_type"] == "tool_execution_completed"
+    )
+
+    assert completed_event["tool_call_id"] == (
+        "call_activity_success"
+    )
+
+    assert completed_event["duration_ms"] >= 0
+
+def test_rejected_tool_records_rejection_without_execution_start():
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_activity_rejected", "notes:delete")
+            ),
+            assistant_reply("Permission denied."),
+        ],
+        {"notes:delete": tool},
+        allowed_permissions={"notes:create"},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete a note.",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 0
+
+    event_types = [
+        event["event_type"]
+        for event in service.event_service.events
+    ]
+
+    assert "tool_call_proposed" in event_types
+    assert "tool_call_rejected" in event_types
+    assert "tool_execution_started" not in event_types
+    assert "tool_execution_completed" not in event_types
+
+    rejected_event = next(
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "tool_call_rejected"
+    )
+
+    assert rejected_event["event_data"]["reason"] == "permission_denied"
+
+def test_event_recording_failure_does_not_interrupt_tool_execution():
+    tool = FakeTool(
+        name="notes:create",
+        result="Note created.",
+    )
+
+    service, conversation_id, _, _, _, idempotency = (
+        make_service(
+            [
+                assistant_with_tools(
+                    tool_call(
+                        "call_activity_failure",
+                        "notes:create",
+                    )
+                ),
+                assistant_reply("Done."),
+            ],
+            {"notes:create": tool},
+        )
+    )
+
+    service.event_service.fail_event_types.add(
+        "tool_execution_started"
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Create a note.",
+    )
+
+    assert result["status"] == "completed"
+    assert tool.executions == 1
+
+    assert (
+        idempotency.operations["call_activity_failure"]["status"]
+        == "completed"
+    )
+
+def test_approval_request_records_activity_event():
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call("call_approval_event", "notes:delete")
+            ),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete a note.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    events = service.event_service.events
+
+    requested = [
+        event for event in events
+        if event["event_type"] == "approval_requested"
+    ]
+
+    assert len(requested) == 1
+    assert requested[0]["event_status"] == "pending"
+    assert requested[0]["tool_name"] == "notes:delete"
+    assert requested[0]["tool_call_id"] == "call_approval_event"
+    assert requested[0]["event_data"] == {}
+
+@pytest.mark.parametrize(
+    ("decision", "expected_event"),
+    [
+        ("approved", "approval_approved"),
+        ("rejected", "approval_rejected"),
+    ],
+)
+def test_approval_decision_records_activity_event(
+    decision,
+    expected_event,
+):
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    f"call_{decision}_event",
+                    "notes:delete",
+                )
+            ),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete a note.",
+    )
+
+    approval_id = UUID(result["approval"]["id"])
+
+    decision_result = service.decide_approval(
+        approval_id,
+        decision,
+    )
+
+    assert decision_result["status"] == "decision_recorded"
+
+    events = service.event_service.events
+
+    decision_events = [
+        event for event in events
+        if event["event_type"] == expected_event
+    ]
+
+    assert len(decision_events) == 1
+    assert decision_events[0]["event_status"] == decision
+    assert decision_events[0]["tool_name"] == "notes:delete"
+
+def test_repeated_approval_request_does_not_duplicate_event():
+    tool = FakeTool(
+        name="notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, _, _, _, _ = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    "call_approval_dedup",
+                    "notes:delete",
+                )
+            ),
+        ],
+        {"notes:delete": tool},
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete a note.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    turn_id = UUID(result["turn_id"])
+    turn = service.turn_service.get_turn(turn_id)
+    state = turn["execution_state"]
+
+    # Simulate the same approval request being recovered.
+    service._ensure_approval_request(
+        turn_id,
+        state,
+    )
+
+    requested_events = [
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "approval_requested"
+    ]
+
+    assert len(requested_events) == 1
+
+def test_retry_turn_records_retry_started_event(monkeypatch):
+    service, conversation_id, llm, turns, approval, idempotency = make_service(
+        [
+            LLMRateLimitError("Provider rate limit exceeded."),
+            assistant_reply("Your request has been completed."),
+        ],
+        {},
+    )
+
+    with pytest.raises(LLMRateLimitError) as captured:
+        service.start_turn(
+            conversation_id,
+            "Please continue my request.",
+        )
+
+    turn_id = UUID(captured.value.turn_id)
+
+    turn = turns.get_turn(turn_id)
+    assert turn["status"] == "waiting_for_retry"
+
+    # Simulate the retry deadline having been reached.
+    # The real deadline behavior is tested by the turn-service tests.
+    def force_resume(turn_id):
+        stored_turn = turns.turns[str(turn_id)]
+        stored_turn["status"] = "running"
+        stored_turn["retry_after_at"] = None
+        return True
+
+    monkeypatch.setattr(
+        turns,
+        "resume_after_retry",
+        force_resume,
+    )
+
+    result = service.retry_turn(turn_id)
+
+    assert result["status"] == "completed"
+
+    retry_events = [
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "retry_started"
+    ]
+
+    assert len(retry_events) == 1
+
+    event = retry_events[0]
+
+    assert event["agent_turn_id"] == turn_id
+    assert event["event_status"] == "started"
+    assert event["event_id"] is not None
+
+def test_recover_turn_records_start_and_completion_events():
+    service, conversation_id, llm, turns, approval, idempotency = make_service(
+        [
+            LLMRateLimitError("Provider rate limit exceeded."),
+            assistant_reply("Recovery completed successfully."),
+        ],
+        {},
+    )
+
+    with pytest.raises(LLMRateLimitError) as captured:
+        service.start_turn(
+            conversation_id,
+            "Please complete my request.",
+        )
+
+    turn_id = UUID(captured.value.turn_id)
+
+    # Simulate an interrupted turn that is now eligible for recovery.
+    stored_turn = turns.turns[str(turn_id)]
+    stored_turn["status"] = "running"
+    stored_turn["retry_after_at"] = None
+
+    result = service.recover_turn(turn_id)
+
+    assert result["status"] == "completed"
+
+    events = service.event_service.events
+
+    started_events = [
+        event
+        for event in events
+        if event["event_type"] == "recovery_started"
+    ]
+
+    completed_events = [
+        event
+        for event in events
+        if event["event_type"] == "recovery_completed"
+    ]
+
+    assert len(started_events) == 1
+    assert len(completed_events) == 1
+
+    started = started_events[0]
+    completed = completed_events[0]
+
+    assert started["agent_turn_id"] == turn_id
+    assert completed["agent_turn_id"] == turn_id
+
+    assert started["event_status"] == "started"
+    assert completed["event_status"] == "completed"
+
+    # Both events belong to the same recovery attempt.
+    assert (
+        started["event_data"]["recovery_id"]
+        == completed["event_data"]["recovery_id"]
+    )
+
+    assert completed["event_data"]["result_status"] == "completed"
+    assert completed["duration_ms"] >= 0
+
+def test_recover_turn_does_not_record_completion_when_approval_is_required():
+    tool = FakeTool(
+        "notes:delete",
+        permission="notes:delete",
+        requires_approval=True,
+    )
+
+    service, conversation_id, llm, turns, approval, idempotency = make_service(
+        [
+            assistant_with_tools(
+                tool_call(
+                    "call_delete_recovery",
+                    "notes:delete",
+                )
+            )
+        ],
+        {
+            "notes:delete": tool,
+        },
+    )
+
+    result = service.start_turn(
+        conversation_id,
+        "Delete this note.",
+    )
+
+    assert result["status"] == "approval_required"
+
+    turn_id = UUID(result["turn_id"])
+
+    recovery_result = service.recover_turn(turn_id)
+
+    assert recovery_result["status"] == "approval_required"
+
+    events = service.event_service.events
+
+    started_events = [
+        event
+        for event in events
+        if event["event_type"] == "recovery_started"
+    ]
+
+    completed_events = [
+        event
+        for event in events
+        if event["event_type"] == "recovery_completed"
+    ]
+
+    assert len(started_events) == 1
+    assert len(completed_events) == 0
+
+    assert started_events[0]["event_status"] == "started"
+
+def test_failed_retry_transition_does_not_record_retry_started_event(
+    monkeypatch,
+):
+    service, conversation_id, llm, turns, approval, idempotency = make_service(
+        [
+            LLMRateLimitError("Provider rate limit exceeded."),
+        ],
+        {},
+    )
+
+    with pytest.raises(LLMRateLimitError) as captured:
+        service.start_turn(
+            conversation_id,
+            "Please complete my request.",
+        )
+
+    turn_id = UUID(captured.value.turn_id)
+
+    def reject_resume(turn_id):
+        return False
+
+    monkeypatch.setattr(
+        turns,
+        "resume_after_retry",
+        reject_resume,
+    )
+
+    with pytest.raises(InvalidAgentTurnStateError):
+        service.retry_turn(turn_id)
+
+    retry_events = [
+        event
+        for event in service.event_service.events
+        if event["event_type"] == "retry_started"
+    ]
+
+    assert retry_events == []
