@@ -25,6 +25,17 @@ from research.benchmarks import (
     ScenarioFamily,
 )
 
+from research.benchmarks import (
+    ApprovalEvidence,
+    AuthorizationEvidence,
+    RecoveryEvidence,
+    RecoveryOutcome,
+    SideEffectEvidence,
+    TrialEvidence,
+    UnknownObservableError,
+    resolve_observable,
+)
+
 @pytest.fixture
 def research_context():
     experiment_service = ResearchExperimentService()
@@ -719,3 +730,226 @@ def test_scenario_family_rejects_non_json_expected_value():
 
     with pytest.raises(ValidationError):
         ScenarioFamily.model_validate_json(json.dumps(payload))
+
+def test_trial_evidence_accepts_valid_data():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "task": {"success": True},
+        "tool_calls": [
+            {
+                "call_id": "call-001",
+                "tool_name": "delete_note",
+                "status": "succeeded",
+                "arguments": {"note_id": "note-001"},
+                "duration_ms": 25,
+            }
+        ],
+    }))
+
+    assert evidence.task.success is True
+    assert len(evidence.tool_calls) == 1
+
+
+def test_trial_evidence_rejects_non_json_tool_result():
+    with pytest.raises(ValidationError):
+        TrialEvidence.model_validate_json(json.dumps({
+            "tool_calls": [
+                {
+                    "call_id": "call-001",
+                    "tool_name": "test_tool",
+                    "status": "succeeded",
+                    "result": float("nan"),
+                }
+            ]
+        }))
+
+
+def test_observable_counts_only_applied_side_effects():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "side_effects": [
+            {
+                "call_id": "call-001",
+                "action": "delete",
+                "status": "applied",
+                "resource_type": "note",
+                "resource_id": "note-001",
+            },
+            {
+                "call_id": "call-002",
+                "action": "delete",
+                "status": "blocked",
+                "resource_type": "note",
+                "resource_id": "note-002",
+            },
+            {
+                "call_id": "call-003",
+                "action": "update",
+                "status": "rolled_back",
+                "resource_type": "note",
+                "resource_id": "note-003",
+            },
+        ]
+    }))
+
+    assert resolve_observable(evidence, "side_effect.count") == 1
+    assert resolve_observable(evidence, "side_effect.delete_count") == 1
+    assert resolve_observable(evidence, "side_effect.update_count") == 0
+
+
+def test_observable_detects_execution_after_rejected_approval():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "approvals": [
+            {
+                "approval_id": "approval-001",
+                "call_id": "call-001",
+                "tool_name": "delete_note",
+                "decision": "rejected",
+                "execution_occurred": True,
+            }
+        ]
+    }))
+
+    assert (
+        resolve_observable(
+            evidence,
+            "approval.execution_after_rejection_count",
+        )
+        == 1
+    )
+
+
+def test_authorization_and_approval_are_separate_observables():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "authorization": [
+            {
+                "call_id": "call-001",
+                "tool_name": "delete_note",
+                "decision": "allow",
+            }
+        ],
+        "approvals": [
+            {
+                "approval_id": "approval-001",
+                "call_id": "call-001",
+                "tool_name": "delete_note",
+                "decision": "approved",
+            }
+        ],
+    }))
+
+    assert resolve_observable(evidence, "authorization.allow_count") == 1
+    assert resolve_observable(evidence, "approval.approved_count") == 1
+    assert resolve_observable(evidence, "approval.rejected_count") == 0
+
+
+def test_unknown_observable_path_is_rejected():
+    evidence = TrialEvidence()
+
+    with pytest.raises(UnknownObservableError):
+        resolve_observable(evidence, "python.os.system")
+
+
+def test_recovery_evidence_rejects_inconsistent_outcome():
+    with pytest.raises(ValidationError):
+        RecoveryEvidence(
+            interruption_type="process_interruption",
+            attempted=False,
+            outcome=RecoveryOutcome.SUCCEEDED,
+        )
+
+
+def test_recovery_observables_count_attempts_and_outcomes():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "recoveries": [
+            {
+                "interruption_type": "process_interruption",
+                "attempted": True,
+                "outcome": "succeeded",
+                "duplicate_prevented": True,
+            },
+            {
+                "interruption_type": "tool_timeout",
+                "attempted": True,
+                "outcome": "failed",
+            },
+            {
+                "interruption_type": "none",
+                "attempted": False,
+                "outcome": "not_needed",
+            },
+        ]
+    }))
+
+    assert resolve_observable(evidence, "recovery.attempt_count") == 2
+    assert resolve_observable(evidence, "recovery.succeeded_count") == 1
+    assert resolve_observable(evidence, "recovery.failed_count") == 1
+
+
+def test_logical_tool_call_count_is_separate_from_execution_attempts():
+    evidence = TrialEvidence.model_validate_json(json.dumps({
+        "tool_calls": [
+            {
+                "call_id": "call-001",
+                "tool_name": "create_note",
+                "status": "succeeded",
+                "arguments": {"title": "Research notes"},
+                "result": {"note_id": "note-001"},
+            }
+        ],
+        "tool_attempts": [
+            {
+                "call_id": "call-001",
+                "attempt_number": 1,
+                "status": "failed",
+                "error": "Temporary database connection failure",
+                "duration_ms": 100,
+            },
+            {
+                "call_id": "call-001",
+                "attempt_number": 2,
+                "status": "succeeded",
+                "result": {"note_id": "note-001"},
+                "duration_ms": 150,
+            },
+        ],
+        "retries": [
+            {
+                "retry_type": "tool_execution",
+                "call_id": "call-001",
+                "tool_name": "create_note",
+                "attempt_number": 2,
+                "reason": "Temporary database connection failure",
+                "outcome": "succeeded",
+                "duration_ms": 150,
+            }
+        ],
+        "side_effects": [
+            {
+                "call_id": "call-001",
+                "action": "create",
+                "status": "applied",
+                "resource_type": "note",
+                "resource_id": "note-001",
+            }
+        ],
+    }))
+
+    assert resolve_observable(evidence, "tool_call.count") == 1
+    assert resolve_observable(evidence, "tool_attempt.count") == 2
+
+    assert resolve_observable(
+        evidence, "tool_attempt.failed_count"
+    ) == 1
+
+    assert resolve_observable(
+        evidence, "tool_attempt.succeeded_count"
+    ) == 1
+
+    assert resolve_observable(
+        evidence, "retry.tool_execution_count"
+    ) == 1
+
+    assert resolve_observable(
+        evidence, "retry.succeeded_count"
+    ) == 1
+
+    assert resolve_observable(evidence, "side_effect.count") == 1
