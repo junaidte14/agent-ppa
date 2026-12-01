@@ -33,7 +33,6 @@ app.include_router(conversations_router)
 app.include_router(approvals_router)
 app.include_router(activity_router)
 
-
 @app.get("/api/health")
 def health_check():
     return {
