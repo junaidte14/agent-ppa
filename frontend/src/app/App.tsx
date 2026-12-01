@@ -5,6 +5,7 @@ import Topbar from "../components/layout/Topbar";
 
 import DashboardPage from "../features/dashboard/DashboardPage";
 import ChatPage from "../features/chat/ChatPage";
+import ActivityPage from "../features/activity/ActivityPage";
 
 import WorkspacePlaceholder from "../components/common/WorkspacePlaceholder";
 
@@ -45,6 +46,9 @@ export default function App() {
 
       case "Notes":
         return <NotesPage />;
+      
+      case "Activity":
+        return <ActivityPage />;
 
       default:
         return (

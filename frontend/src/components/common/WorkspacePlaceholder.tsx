@@ -12,22 +12,11 @@ const descriptions: Record<Page, string> = {
   Dashboard: "",
   Chat: "Your conversational interface connects to the existing PPA agent.",
   Notes: "The Notes Management interface will connect to our existing PostgreSQL-backed Notes services.",
-  Search: "Search across your saved notes will be available here.",
   Activity: "A detailed view of agent executions, tool calls and operation history will be developed here.",
-  Memory: "Persistent personal memory and contextual retrieval.",
-  Research: "An intelligent research workspace for papers, sources and findings.",
-  Reminders: "Scheduled reminders and recurring notifications.",
-  Documents: "Upload, search and ask questions about your documents.",
-  Automation: "Create workflows that combine tools and actions.",
   Settings: "Application and agent configuration.",
 };
 
 const futurePages: Page[] = [
-  "Memory",
-  "Research",
-  "Reminders",
-  "Documents",
-  "Automation",
 ];
 
 export default function WorkspacePlaceholder({
