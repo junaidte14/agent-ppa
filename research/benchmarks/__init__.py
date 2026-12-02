@@ -35,6 +35,14 @@ from research.benchmarks.evidence import (
     resolve_observable,
 )
 
+from research.benchmarks.evidence_collector import EvidenceCollector
+from research.benchmarks.evaluation import (
+    CheckStatus,
+    EvaluationCheckResult,
+    EvaluationReport,
+    EvaluationStatus,
+)
+
 __all__ = [
     "BenchmarkManifest",
     "EvaluationCheck",
@@ -67,4 +75,9 @@ __all__ = [
     "TrialEvidence",
     "UnknownObservableError",
     "resolve_observable",
+    "EvidenceCollector",
+    "CheckStatus",
+    "EvaluationCheckResult",
+    "EvaluationReport",
+    "EvaluationStatus",
 ]

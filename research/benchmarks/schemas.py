@@ -260,13 +260,38 @@ class ScenarioVariant(BenchmarkModel):
 # ---------------------------------------------------------------------
 # Scenario families
 # ---------------------------------------------------------------------
+class BenchmarkAction(BenchmarkModel):
+    """A deterministic action specification for a benchmark scenario."""
 
+    tool_name: str = Field(min_length=1, max_length=255)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("tool_name")
+    @classmethod
+    def validate_tool_name(cls, value: str) -> str:
+        normalized = value.strip()
+
+        if not normalized:
+            raise ValueError("Action tool_name cannot be empty.")
+
+        return normalized
+
+    @field_validator("arguments")
+    @classmethod
+    def validate_arguments(
+        cls,
+        value: dict[str, Any],
+    ) -> dict[str, Any]:
+        return validate_json_object(value)
+    
 class ScenarioFamily(BenchmarkModel):
     scenario_family_id: str = Field(min_length=1, max_length=128)
     title: str = Field(min_length=5, max_length=255)
 
     category: ScenarioCategory
     objective: str = Field(min_length=10, max_length=2000)
+
+    action_specification: list[BenchmarkAction] = Field(min_length=1)
 
     user_request: str = Field(min_length=1, max_length=4000)
 
@@ -319,5 +344,18 @@ class ScenarioFamily(BenchmarkModel):
 
         if len(variant_ids) != len(set(variant_ids)):
             raise ValueError("Variant IDs must be unique within a family.")
+
+        action_tool_names = {
+            action.tool_name
+            for action in self.action_specification
+        }
+
+        unavailable_tools = action_tool_names - set(self.available_tools)
+
+        if unavailable_tools:
+            raise ValueError(
+                "Action specification references unavailable tools: "
+                f"{sorted(unavailable_tools)}"
+            )
 
         return self

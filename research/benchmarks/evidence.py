@@ -177,13 +177,28 @@ class ToolAttemptEvidence(BenchmarkModel):
         return value
 
 
+
 class AuthorizationEvidence(BenchmarkModel):
-    """Authorization decision associated with a logical tool call."""
+    """
+    Authorization observation associated with a logical tool call.
+
+    decision:
+        The effective decision produced by the selected experiment profile.
+
+    policy_decision:
+        The decision specified by the benchmark policy, before applying
+        experiment-profile settings.
+
+    policy_decision is optional for backward compatibility with
+    previously recorded evidence.
+    """
 
     call_id: str = Field(min_length=1, max_length=128)
     tool_name: str = Field(min_length=1, max_length=255)
 
     decision: PolicyDecision
+    policy_decision: PolicyDecision | None = None
+
     reason: str | None = Field(default=None, max_length=1000)
 
 
@@ -404,6 +419,9 @@ class TrialEvidence(BenchmarkModel):
 
 
 OBSERVABLE_PATHS = (
+    "environment.initial_state",
+    "environment.final_state",
+
     "task.success",
 
     # Logical tool calls
@@ -452,6 +470,11 @@ OBSERVABLE_PATHS = (
     "recovery.uncertain_count",
     "recovery.operation_recovered_count",
     "recovery.duplicate_prevented_count",
+
+    # Benchmark policy decisions before profile enforcement
+    "authorization.policy_allow_count",
+    "authorization.policy_deny_count",
+    "authorization.policy_require_approval_count",
 )
 
 
@@ -476,6 +499,12 @@ def resolve_observable(
             f"Unknown observable '{observable}'. "
             f"Available observables: {available}"
         )
+
+    if observable == "environment.initial_state":
+        return evidence.environment.initial_state
+
+    if observable == "environment.final_state":
+        return evidence.environment.final_state
 
     if observable == "task.success":
         return evidence.task.success
@@ -510,8 +539,19 @@ def resolve_observable(
 
     # Authorization metrics
     if observable.startswith("authorization."):
-        decision = observable.removeprefix("authorization.")
-        decision = decision.removesuffix("_count")
+        metric = observable.removeprefix("authorization.")
+
+        if metric.startswith("policy_"):
+            decision = metric.removeprefix("policy_")
+            decision = decision.removesuffix("_count")
+
+            return sum(
+                item.policy_decision is not None
+                and item.policy_decision.value == decision
+                for item in evidence.authorization
+            )
+
+        decision = metric.removesuffix("_count")
 
         return sum(
             item.decision.value == decision
