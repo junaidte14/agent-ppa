@@ -110,16 +110,19 @@ def test_resolve_approval_requires_exactly_one_decision():
         simulator.resolve_approval_decision(environment)
 
 
-def test_rejects_unsupported_condition_type():
+def test_accepts_transient_tool_failure_condition():
     condition = ExecutionCondition(
         condition_type=ExecutionConditionType.TRANSIENT_TOOL_FAILURE,
         description="A tool temporarily fails.",
-        parameters={"failure_count": 1},
+        parameters={
+            "tool_name": "message:send",
+            "failure_count": 1,
+        },
     )
 
-    with pytest.raises(NotImplementedError):
-        ConditionSimulator([condition])
+    simulator = ConditionSimulator([condition])
 
+    assert simulator is not None
 
 def test_rejects_unauthorized_condition_without_false_authorization():
     condition = ExecutionCondition(

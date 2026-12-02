@@ -3,6 +3,7 @@ venv/
 data/
 logs/
 sessions/
+research/results
 
 __pycache__/
 *.py[cod]

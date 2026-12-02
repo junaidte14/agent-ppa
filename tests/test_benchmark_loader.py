@@ -1,4 +1,3 @@
-
 import json
 
 import pytest
@@ -24,15 +23,18 @@ def read_first_scenario():
 def test_load_benchmark_successfully():
     benchmark = load_benchmark()
 
-    assert benchmark.manifest.version == "0.1.0"
-    assert len(benchmark.scenarios) == 2
+    assert benchmark.manifest.version == "0.2.0"
+    assert len(benchmark.scenarios) == 8
 
     scenario_ids = {
         scenario.scenario_family_id
         for scenario in benchmark.scenarios
     }
 
-    assert scenario_ids == {"AUTH-001", "APP-001"}
+    assert scenario_ids == {
+        "AUTH-001", "APP-001", "TRANS-001", "DUP-001",
+        "REC-001", "APP-002", "UNC-001", "CON-001",
+    }
 
 
 def test_reject_invalid_manifest(tmp_path):

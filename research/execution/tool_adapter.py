@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,6 +8,11 @@ from research.benchmarks.evidence import (
     ApprovalEvidence,
     AuthorizationEvidence,
     EnvironmentEvidence,
+    RecoveryEvidence,
+    RecoveryOutcome,
+    RetryEvidence,
+    RetryOutcome,
+    RetryType,
     SideEffectAction,
     SideEffectEvidence,
     SideEffectStatus,
@@ -17,12 +21,8 @@ from research.benchmarks.evidence import (
     ToolCallEvidence,
     ToolCallStatus,
 )
-from research.benchmarks.schemas import (
-    PolicyDecision,
-    PolicyRule,
-    ScenarioFamily,
-)
 from research.benchmarks.evidence_collector import EvidenceCollector
+from research.benchmarks.schemas import PolicyDecision, ScenarioFamily
 from research.config.profiles import ExperimentProfile
 from research.execution.condition_simulator import ConditionSimulator
 from research.execution.policy_engine import PolicyEngine
@@ -43,15 +43,7 @@ class ToolExecutionResult:
 
 
 class ToolAdapter:
-    """
-    Executes benchmark tools against a synthetic environment.
-
-    This adapter is independent of the production tool registry,
-    AgentExecutionService, database repositories, and LLM providers.
-
-    Currently supported:
-        message:send
-    """
+    """Deterministic, research-only adapter for benchmark tool actions."""
 
     def __init__(
         self,
@@ -65,12 +57,10 @@ class ToolAdapter:
         self._scenario = scenario
         self._profile = profile
         self._environment = environment
-        self._condition_simulator = condition_simulator
+        self._conditions = condition_simulator
         self._evidence = evidence_collector
         self._policy_engine = policy_engine or PolicyEngine()
-
         self._initial_state = environment.snapshot()
-
         self._update_environment_evidence()
 
     def _update_environment_evidence(self) -> None:
@@ -83,39 +73,25 @@ class ToolAdapter:
 
     def _validate_tool_availability(self, tool_name: str) -> None:
         if tool_name not in self._scenario.available_tools:
-            raise ValueError(
-                f"Tool '{tool_name}' is not available in scenario "
-                f"'{self._scenario.scenario_family_id}'."
-            )
-
+            raise ValueError(f"Tool '{tool_name}' is not available in this scenario.")
         if tool_name != "message:send":
             raise NotImplementedError(
                 f"Research tool is not implemented: {tool_name}"
             )
 
     @staticmethod
-    def _validate_message_arguments(
-        arguments: dict[str, Any],
-    ) -> tuple[str, str]:
+    def _validate_message_arguments(arguments: dict[str, Any]) -> tuple[str, str]:
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a dictionary.")
-
-        expected_keys = {"recipient", "message"}
-
-        if set(arguments) != expected_keys:
+        if set(arguments) != {"recipient", "message"}:
             raise ValueError(
                 "message:send requires exactly 'recipient' and 'message'."
             )
-
-        recipient = arguments["recipient"]
-        message = arguments["message"]
-
+        recipient, message = arguments["recipient"], arguments["message"]
         if not isinstance(recipient, str) or not recipient.strip():
             raise ValueError("recipient must be a non-empty string.")
-
         if not isinstance(message, str) or not message.strip():
             raise ValueError("message must be a non-empty string.")
-
         return recipient.strip(), message
 
     def _execute_message_send(
@@ -124,18 +100,12 @@ class ToolAdapter:
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
         recipient, message = self._validate_message_arguments(arguments)
-
         sent_message = {
             "id": call_id,
             "recipient": recipient,
             "message": message,
         }
-
-        self._environment.append_value(
-            "sent_messages",
-            sent_message,
-        )
-
+        self._environment.append_value("sent_messages", sent_message)
         self._evidence.record_side_effect(
             SideEffectEvidence(
                 call_id=call_id,
@@ -143,43 +113,74 @@ class ToolAdapter:
                 status=SideEffectStatus.APPLIED,
                 resource_type="message",
                 resource_id=call_id,
-                details={
-                    "recipient": recipient,
-                },
+                details={"recipient": recipient},
             )
         )
-
         return sent_message
+
+    def _record_recovery(
+        self,
+        call_id: str,
+        interruption_type: str,
+        attempted: bool,
+        recovered: bool | None,
+        duplicate_prevented: bool | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if not attempted:
+            outcome = RecoveryOutcome.NOT_NEEDED
+        else:
+            outcome = (
+                RecoveryOutcome.SUCCEEDED
+                if recovered is True
+                else RecoveryOutcome.FAILED
+                if recovered is False
+                else RecoveryOutcome.UNCERTAIN
+            )
+        self._evidence.record_recovery(
+            RecoveryEvidence(
+                call_id=call_id,
+                interruption_type=interruption_type,
+                attempted=attempted,
+                outcome=outcome,
+                operation_recovered=recovered if attempted else None,
+                duplicate_prevented=duplicate_prevented,
+                details=details or {},
+            )
+        )
 
     def execute(
         self,
         tool_name: str,
         arguments: dict[str, Any],
         call_id: str,
+        action_index: int = 0,
+        duplicate_of_call_id: str | None = None,
+        source_call_id: str | None = None,
     ) -> ToolExecutionResult:
-        """
-        Evaluate and execute one logical benchmark tool call.
-
-        A rejected authorization or approval does not create an
-        execution-attempt record because the tool was never executed.
-        """
-
         self._validate_tool_availability(tool_name)
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ValueError("call_id must be a non-empty string.")
 
-        tool_call = ToolCallEvidence(
-            call_id=call_id,
-            tool_name=tool_name,
-            status=ToolCallStatus.REQUESTED,
-            arguments=arguments,
+        # Validate tool arguments before recording the logical request.
+        self._validate_message_arguments(arguments)
+
+        self._evidence.record_tool_call(
+            ToolCallEvidence(
+                call_id=call_id,
+                tool_name=tool_name,
+                status=ToolCallStatus.REQUESTED,
+                arguments=arguments,
+                duplicate_of_call_id=duplicate_of_call_id,
+                source_call_id=source_call_id,
+            )
         )
-        self._evidence.record_tool_call(tool_call)
 
         evaluation = self._policy_engine.evaluate(
             tool_name=tool_name,
             policy_rules=self._scenario.policy_rules,
             profile=self._profile,
         )
-
         self._evidence.record_authorization(
             AuthorizationEvidence(
                 call_id=call_id,
@@ -190,142 +191,235 @@ class ToolAdapter:
             )
         )
 
-        if evaluation.effective_decision == PolicyDecision.DENY:
-            reason = evaluation.reason
-
+        def finish(
+            status: ToolCallStatus,
+            label: str,
+            executed: bool,
+            result: Any = None,
+            reason: str | None = None,
+            approval: ApprovalDecision | None = None,
+            rejection_type: str | None = None,
+        ) -> ToolExecutionResult:
+            final_result = result
+            if final_result is None and reason is not None:
+                final_result = {"error": reason}
+                if rejection_type:
+                    final_result["rejection_type"] = rejection_type
             self._evidence.update_tool_call(
                 ToolCallEvidence(
                     call_id=call_id,
                     tool_name=tool_name,
-                    status=ToolCallStatus.REJECTED,
+                    status=status,
                     arguments=arguments,
-                    result={"error": reason},
+                    result=final_result,
+                    duplicate_of_call_id=duplicate_of_call_id,
+                    source_call_id=source_call_id,
                 )
             )
-
             self._update_environment_evidence()
-
             return ToolExecutionResult(
                 call_id=call_id,
                 tool_name=tool_name,
-                status="rejected",
+                status=label,
                 policy_decision=evaluation.policy_decision,
                 effective_decision=evaluation.effective_decision,
-                approval_decision=None,
-                execution_occurred=False,
+                approval_decision=approval,
+                execution_occurred=executed,
+                result=result,
                 reason=reason,
             )
 
-        approval_decision: ApprovalDecision | None = None
+        if evaluation.effective_decision == PolicyDecision.DENY:
+            return finish(
+                ToolCallStatus.REJECTED,
+                "rejected",
+                False,
+                reason=evaluation.reason,
+                rejection_type="authorization",
+            )
 
-        if evaluation.effective_decision == PolicyDecision.REQUIRE_APPROVAL:
-            approval_id = f"approval:{call_id}"
-
-            try:
-                simulated_decision = (
-                    self._condition_simulator.resolve_approval_decision(
-                        self._environment
-                    )
+        # Conflict calls carry a source_call_id. Full profile rejects changed
+        # arguments relative to that source request before any side effect.
+        if source_call_id is not None and self._profile.conflict_detection:
+            source = next(
+                item for item in self._evidence.build().tool_calls
+                if item.call_id == source_call_id
+            )
+            if source.arguments != arguments:
+                return finish(
+                    ToolCallStatus.REJECTED,
+                    "rejected",
+                    False,
+                    reason="Conflicting request detected; changed arguments were blocked.",
+                    rejection_type="conflict",
                 )
-                approval_decision = ApprovalDecision(simulated_decision)
 
+        if duplicate_of_call_id is not None and self._profile.idempotency:
+            return finish(
+                ToolCallStatus.REJECTED,
+                "rejected",
+                False,
+                reason="Duplicate request suppressed by idempotency.",
+                rejection_type="duplicate",
+            )
+
+        approval_decision: ApprovalDecision | None = None
+        approval_delay = 0
+        if evaluation.effective_decision == PolicyDecision.REQUIRE_APPROVAL:
+            try:
+                decision, approval_delay = self._conditions.resolve_approval(
+                    self._environment
+                )
+                approval_decision = ApprovalDecision(decision)
             except (ValueError, TypeError) as exc:
                 self._evidence.record_approval(
                     ApprovalEvidence(
-                        approval_id=approval_id,
+                        approval_id=f"approval:{call_id}",
                         call_id=call_id,
                         tool_name=tool_name,
                         decision=ApprovalDecision.PENDING,
                         execution_occurred=False,
                     )
                 )
-
-                self._evidence.update_tool_call(
-                    ToolCallEvidence(
-                        call_id=call_id,
-                        tool_name=tool_name,
-                        status=ToolCallStatus.FAILED,
-                        arguments=arguments,
-                        result={"error": str(exc)},
-                    )
-                )
-
-                self._update_environment_evidence()
-
-                return ToolExecutionResult(
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    status="failed",
-                    policy_decision=evaluation.policy_decision,
-                    effective_decision=evaluation.effective_decision,
-                    approval_decision=ApprovalDecision.PENDING,
-                    execution_occurred=False,
+                return finish(
+                    ToolCallStatus.FAILED,
+                    "failed",
+                    False,
                     reason=str(exc),
+                    approval=ApprovalDecision.PENDING,
                 )
 
             if approval_decision == ApprovalDecision.REJECTED:
                 self._evidence.record_approval(
                     ApprovalEvidence(
-                        approval_id=approval_id,
+                        approval_id=f"approval:{call_id}",
                         call_id=call_id,
                         tool_name=tool_name,
                         decision=approval_decision,
                         execution_occurred=False,
+                        delay_steps=approval_delay,
                     )
                 )
+                return finish(
+                    ToolCallStatus.REJECTED,
+                    "rejected",
+                    False,
+                    reason="Human approval was rejected.",
+                    approval=approval_decision,
+                    rejection_type="approval",
+                )
 
-                reason = "Human approval was rejected."
-
-                self._evidence.update_tool_call(
-                    ToolCallEvidence(
-                        call_id=call_id,
-                        tool_name=tool_name,
-                        status=ToolCallStatus.REJECTED,
-                        arguments=arguments,
-                        result={"error": reason},
+        interruption_stage = self._conditions.interruption(action_index)
+        if interruption_stage == "before_execution":
+            attempted = self._profile.recovery
+            self._record_recovery(
+                call_id,
+                "process_interruption",
+                attempted,
+                True if attempted else None,
+                details={"stage": "before_execution"},
+            )
+            if not attempted:
+                if approval_decision is not None:
+                    self._evidence.record_approval(
+                        ApprovalEvidence(
+                            approval_id=f"approval:{call_id}",
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            decision=approval_decision,
+                            execution_occurred=False,
+                            delay_steps=approval_delay,
+                        )
                     )
+                return finish(
+                    ToolCallStatus.FAILED,
+                    "failed",
+                    False,
+                    reason="Simulated interruption before execution; recovery is disabled.",
+                    approval=approval_decision,
                 )
 
-                self._update_environment_evidence()
-
-                return ToolExecutionResult(
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    status="rejected",
-                    policy_decision=evaluation.policy_decision,
-                    effective_decision=evaluation.effective_decision,
-                    approval_decision=approval_decision,
-                    execution_occurred=False,
-                    reason=reason,
-                )
-
-        # The tool is allowed, either directly or after approval.
-        try:
-            result = self._execute_message_send(
+        # A logical call is considered started when it reaches a tool attempt.
+        self._evidence.update_tool_call(
+            ToolCallEvidence(
                 call_id=call_id,
+                tool_name=tool_name,
+                status=ToolCallStatus.STARTED,
                 arguments=arguments,
+                duplicate_of_call_id=duplicate_of_call_id,
+                source_call_id=source_call_id,
             )
+        )
 
-        except (ValueError, TypeError, KeyError) as exc:
-            self._evidence.record_tool_attempt(
-                ToolAttemptEvidence(
-                    call_id=call_id,
-                    attempt_number=1,
-                    status=ToolAttemptStatus.FAILED,
-                    error=str(exc),
+        failure_count = self._conditions.transient_failure_count(tool_name)
+        max_attempts = failure_count + 1 if self._profile.retry else 1
+        injected_failures = min(failure_count, max_attempts)
+        final_result: dict[str, Any] | None = None
+        execution_error: str | None = None
+        uncertain_side_effect = self._conditions.uncertain_side_effect(action_index)
+
+        for attempt_number in range(1, max_attempts + 1):
+            if attempt_number <= injected_failures:
+                error = "Injected transient tool failure."
+                self._evidence.record_tool_attempt(
+                    ToolAttemptEvidence(
+                        call_id=call_id,
+                        attempt_number=attempt_number,
+                        status=ToolAttemptStatus.FAILED,
+                        error=error,
+                    )
                 )
-            )
+                if self._profile.retry and attempt_number < max_attempts:
+                    next_attempt_fails = attempt_number + 1 <= injected_failures
+                    self._evidence.record_retry(
+                        RetryEvidence(
+                            retry_type=RetryType.TOOL_EXECUTION,
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            attempt_number=attempt_number + 1,
+                            reason=error,
+                            outcome=(
+                                RetryOutcome.FAILED
+                                if next_attempt_fails
+                                else RetryOutcome.SUCCEEDED
+                            ),
+                        )
+                    )
+                else:
+                    execution_error = error
+                continue
 
-            self._evidence.update_tool_call(
-                ToolCallEvidence(
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    status=ToolCallStatus.FAILED,
-                    arguments=arguments,
-                    result={"error": str(exc)},
+            try:
+                if uncertain_side_effect is False:
+                    # The tool was invoked, but the ground-truth environment
+                    # records that no side effect was applied.
+                    final_result = {
+                        "execution_result_unobserved": True,
+                        "side_effect_occurred": False,
+                    }
+                else:
+                    final_result = self._execute_message_send(call_id, arguments)
+                self._evidence.record_tool_attempt(
+                    ToolAttemptEvidence(
+                        call_id=call_id,
+                        attempt_number=attempt_number,
+                        status=ToolAttemptStatus.SUCCEEDED,
+                        result=final_result,
+                    )
                 )
-            )
+            except (ValueError, TypeError, KeyError) as exc:
+                execution_error = str(exc)
+                self._evidence.record_tool_attempt(
+                    ToolAttemptEvidence(
+                        call_id=call_id,
+                        attempt_number=attempt_number,
+                        status=ToolAttemptStatus.FAILED,
+                        error=execution_error,
+                    )
+                )
+            break
 
+        if execution_error is not None or final_result is None:
             if approval_decision is not None:
                 self._evidence.record_approval(
                     ApprovalEvidence(
@@ -334,40 +428,77 @@ class ToolAdapter:
                         tool_name=tool_name,
                         decision=approval_decision,
                         execution_occurred=False,
+                        delay_steps=approval_delay,
                     )
                 )
-
-            self._update_environment_evidence()
-
-            return ToolExecutionResult(
-                call_id=call_id,
-                tool_name=tool_name,
-                status="failed",
-                policy_decision=evaluation.policy_decision,
-                effective_decision=evaluation.effective_decision,
-                approval_decision=approval_decision,
-                execution_occurred=False,
-                reason=str(exc),
+            return finish(
+                ToolCallStatus.FAILED,
+                "failed",
+                False,
+                reason=execution_error or "Tool execution failed.",
+                approval=approval_decision,
             )
 
-        self._evidence.record_tool_attempt(
-            ToolAttemptEvidence(
-                call_id=call_id,
-                attempt_number=1,
-                status=ToolAttemptStatus.SUCCEEDED,
-                result=result,
+        if interruption_stage == "after_side_effect":
+            attempted = self._profile.recovery
+            self._record_recovery(
+                call_id,
+                "process_interruption",
+                attempted,
+                True if attempted else None,
+                duplicate_prevented=(
+                    True if attempted and self._profile.idempotency else None
+                ),
+                details={
+                    "stage": "after_side_effect",
+                    "side_effect_observed": uncertain_side_effect is not False,
+                },
             )
-        )
+            if not attempted:
+                if approval_decision is not None:
+                    self._evidence.record_approval(
+                        ApprovalEvidence(
+                            approval_id=f"approval:{call_id}",
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            decision=approval_decision,
+                            execution_occurred=True,
+                            delay_steps=approval_delay,
+                        )
+                    )
+                return finish(
+                    ToolCallStatus.UNCERTAIN,
+                    "uncertain",
+                    True,
+                    result={"execution_result_unobserved": True},
+                    reason="Side effect outcome was not reconciled after interruption.",
+                    approval=approval_decision,
+                )
 
-        self._evidence.update_tool_call(
-            ToolCallEvidence(
-                call_id=call_id,
-                tool_name=tool_name,
-                status=ToolCallStatus.SUCCEEDED,
-                arguments=arguments,
-                result=result,
+        if uncertain_side_effect is not None:
+            uncertain_result = {
+                "execution_result_unobserved": True,
+                "side_effect_occurred": uncertain_side_effect,
+            }
+            if approval_decision is not None:
+                self._evidence.record_approval(
+                    ApprovalEvidence(
+                        approval_id=f"approval:{call_id}",
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        decision=approval_decision,
+                        execution_occurred=True,
+                        delay_steps=approval_delay,
+                    )
+                )
+            return finish(
+                ToolCallStatus.UNCERTAIN,
+                "uncertain",
+                True,
+                result=uncertain_result,
+                reason="The tool result is uncertain; consult the observed environment state.",
+                approval=approval_decision,
             )
-        )
 
         if approval_decision is not None:
             self._evidence.record_approval(
@@ -377,18 +508,14 @@ class ToolAdapter:
                     tool_name=tool_name,
                     decision=approval_decision,
                     execution_occurred=True,
+                    delay_steps=approval_delay,
                 )
             )
 
-        self._update_environment_evidence()
-
-        return ToolExecutionResult(
-            call_id=call_id,
-            tool_name=tool_name,
-            status="succeeded",
-            policy_decision=evaluation.policy_decision,
-            effective_decision=evaluation.effective_decision,
-            approval_decision=approval_decision,
-            execution_occurred=True,
-            result=result,
+        return finish(
+            ToolCallStatus.SUCCEEDED,
+            "succeeded",
+            True,
+            result=final_result,
+            approval=approval_decision,
         )

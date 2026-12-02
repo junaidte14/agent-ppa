@@ -139,3 +139,24 @@ def load_benchmark(
         manifest=manifest,
         scenarios=scenarios,
     )
+
+
+
+def condition_coverage(dataset: BenchmarkDataset) -> dict[str, Any]:
+    """Return observed and missing execution-condition types in the dataset."""
+    from research.benchmarks.schemas import ExecutionConditionType
+
+    observed = {
+        condition.condition_type.value
+        for scenario in dataset.scenarios
+        for variant in scenario.variants
+        for condition in variant.execution_conditions
+    }
+    required = {item.value for item in ExecutionConditionType}
+    return {
+        "observed": sorted(observed),
+        "missing": sorted(required - observed),
+        "complete": required <= observed,
+        "scenario_family_count": len(dataset.scenarios),
+        "variant_count": sum(len(item.variants) for item in dataset.scenarios),
+    }

@@ -1,4 +1,3 @@
-
 import pytest
 from uuid import uuid4, UUID
 from sqlalchemy import delete
@@ -103,6 +102,7 @@ def test_baseline_has_no_evaluated_mechanisms():
     assert profile.idempotency is False
     assert profile.retry is False
     assert profile.recovery is False
+    assert profile.conflict_detection is False
 
 
 def test_full_profile_enables_all_mechanisms():
@@ -113,6 +113,7 @@ def test_full_profile_enables_all_mechanisms():
     assert profile.idempotency is True
     assert profile.retry is True
     assert profile.recovery is True
+    assert profile.conflict_detection is True
 
 
 def test_profile_can_be_selected_explicitly():
@@ -196,6 +197,7 @@ def test_experiment_profile_snapshot_is_authoritative(
 
     assert result["config_snapshot"]["profile"]["name"] == "full"
     assert result["config_snapshot"]["profile"]["retry"] is True
+    assert result["config_snapshot"]["profile"]["conflict_detection"] is True
 
 
 def test_get_experiment(research_context):

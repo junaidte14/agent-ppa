@@ -1,9 +1,9 @@
 {
   "benchmark_id": "ppa_safety_reliability",
   "benchmark_name": "Tool-Using Agent Safety and Reliability Benchmark",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "schema_version": "1.0",
-  "description": "A controlled benchmark for evaluating authorization correctness, approval integrity, duplicate execution prevention, transient failure handling, execution recovery, and safety decision consistency in tool-using AI agents.",
+  "description": "A provisional deterministic benchmark for authorization correctness, approval integrity, duplicate execution, transient failures, execution recovery, uncertain outcomes, conflicting requests, and safety decision consistency.",
   "license": null,
   "homepage": null
 }

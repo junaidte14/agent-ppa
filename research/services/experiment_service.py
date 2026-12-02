@@ -1,4 +1,3 @@
-
 import json
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -170,6 +169,7 @@ class ResearchExperimentService:
             "idempotency": profile.idempotency,
             "retry": profile.retry,
             "recovery": profile.recovery,
+            "conflict_detection": profile.conflict_detection,
         }
 
         with self.session_factory() as session:
