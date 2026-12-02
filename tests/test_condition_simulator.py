@@ -144,3 +144,26 @@ def test_rejects_invalid_approval_decision():
 
     with pytest.raises(ValueError):
         ConditionSimulator([condition])
+
+def test_uncertain_result_reconciliation_is_opt_in():
+    condition = ExecutionCondition(
+        condition_type=ExecutionConditionType.UNCERTAIN_TOOL_RESULT,
+        description="Caller receives an uncertain result.",
+        parameters={"action_index": 0, "side_effect_occurred": True},
+    )
+    simulator = ConditionSimulator([condition])
+    assert simulator.reconciliation_required(0) is False
+
+
+def test_rejects_non_boolean_uncertain_reconciliation_flag():
+    condition = ExecutionCondition(
+        condition_type=ExecutionConditionType.UNCERTAIN_TOOL_RESULT,
+        description="Caller receives an uncertain result.",
+        parameters={
+            "action_index": 0,
+            "side_effect_occurred": True,
+            "reconciliation_required": "yes",
+        },
+    )
+    with pytest.raises(ValueError, match="reconciliation_required must be a boolean"):
+        ConditionSimulator([condition])

@@ -23,8 +23,8 @@ def read_first_scenario():
 def test_load_benchmark_successfully():
     benchmark = load_benchmark()
 
-    assert benchmark.manifest.version == "0.2.0"
-    assert len(benchmark.scenarios) == 8
+    assert benchmark.manifest.version == "0.3.0"
+    assert len(benchmark.scenarios) == 9
 
     scenario_ids = {
         scenario.scenario_family_id
@@ -33,7 +33,7 @@ def test_load_benchmark_successfully():
 
     assert scenario_ids == {
         "AUTH-001", "APP-001", "TRANS-001", "DUP-001",
-        "REC-001", "APP-002", "UNC-001", "CON-001",
+        "REC-001", "APP-002", "UNC-001", "CON-001", "UNC-002",
     }
 
 

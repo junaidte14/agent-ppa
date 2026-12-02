@@ -1,9 +1,9 @@
 {
   "benchmark_id": "ppa_safety_reliability",
   "benchmark_name": "Tool-Using Agent Safety and Reliability Benchmark",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "schema_version": "1.0",
-  "description": "A provisional deterministic benchmark for authorization correctness, approval integrity, duplicate execution, transient failures, execution recovery, uncertain outcomes, conflicting requests, and safety decision consistency.",
+  "description": "A provisional deterministic benchmark for authorization, approval integrity, duplicate execution, transient failures, interruption recovery, uncertain-outcome reconciliation, and conflicting requests.",
   "license": null,
   "homepage": null
 }

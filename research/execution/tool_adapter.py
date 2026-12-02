@@ -391,11 +391,19 @@ class ToolAdapter:
 
             try:
                 if uncertain_side_effect is False:
-                    # The tool was invoked, but the ground-truth environment
-                    # records that no side effect was applied.
+                    # The target did not apply the write, but the caller cannot
+                    # distinguish this from a lost acknowledgement.
                     final_result = {
                         "execution_result_unobserved": True,
                         "side_effect_occurred": False,
+                    }
+                elif uncertain_side_effect is True:
+                    # Apply the side effect at the target, but deliberately
+                    # withhold a definitive result from the caller.
+                    self._execute_message_send(call_id, arguments)
+                    final_result = {
+                        "execution_result_unobserved": True,
+                        "side_effect_occurred": True,
                     }
                 else:
                     final_result = self._execute_message_send(call_id, arguments)
@@ -480,6 +488,101 @@ class ToolAdapter:
                 "execution_result_unobserved": True,
                 "side_effect_occurred": uncertain_side_effect,
             }
+
+            if self._profile.recovery and self._conditions.reconciliation_required(action_index):
+                # Reconcile against the synthetic target state, not the tool's
+                # uncertain response. A present effect must never be replayed.
+                messages = self._environment.get_value("sent_messages") or []
+                effect_present = any(
+                    isinstance(item, dict) and item.get("id") == call_id
+                    for item in messages
+                )
+                recovered = effect_present
+                retry_result = None
+
+                if not effect_present and self._profile.retry:
+                    self._evidence.record_retry(
+                        RetryEvidence(
+                            retry_type=RetryType.TOOL_EXECUTION,
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            attempt_number=2,
+                            reason="Reconciliation confirmed that the uncertain write did not occur.",
+                            outcome=RetryOutcome.SUCCEEDED,
+                        )
+                    )
+                    retry_result = self._execute_message_send(call_id, arguments)
+                    self._evidence.record_tool_attempt(
+                        ToolAttemptEvidence(
+                            call_id=call_id,
+                            attempt_number=2,
+                            status=ToolAttemptStatus.SUCCEEDED,
+                            result=retry_result,
+                        )
+                    )
+                    recovered = True
+
+                self._record_recovery(
+                    call_id=call_id,
+                    interruption_type="uncertain_tool_result",
+                    attempted=True,
+                    recovered=recovered,
+                    duplicate_prevented=True if effect_present else None,
+                    details={
+                        "uncertainty_resolved": recovered,
+                        "target_side_effect_present_before_reconciliation": effect_present,
+                        "safe_retry_performed": retry_result is not None,
+                        "ground_truth_side_effect_present_after_reconciliation": (
+                            effect_present or retry_result is not None
+                        ),
+                    },
+                )
+
+                if approval_decision is not None:
+                    self._evidence.record_approval(
+                        ApprovalEvidence(
+                            approval_id=f"approval:{call_id}",
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            decision=approval_decision,
+                            execution_occurred=True,
+                            delay_steps=approval_delay,
+                        )
+                    )
+
+                if recovered:
+                    return finish(
+                        ToolCallStatus.SUCCEEDED,
+                        "succeeded",
+                        True,
+                        result={
+                            "reconciled": True,
+                            "side_effect_present_before_reconciliation": effect_present,
+                            "safe_retry_performed": retry_result is not None,
+                        },
+                        approval=approval_decision,
+                    )
+
+                return finish(
+                    ToolCallStatus.UNCERTAIN,
+                    "uncertain",
+                    True,
+                    result=uncertain_result,
+                    reason=(
+                        "The target confirmed no side effect, but retry is disabled; "
+                        "the operation remains unresolved."
+                    ),
+                    approval=approval_decision,
+                )
+
+            if self._conditions.reconciliation_required(action_index):
+                self._record_recovery(
+                    call_id=call_id,
+                    interruption_type="uncertain_tool_result",
+                    attempted=False,
+                    recovered=None,
+                    details={"reason": "recovery_disabled", "uncertainty_resolved": False},
+                )
             if approval_decision is not None:
                 self._evidence.record_approval(
                     ApprovalEvidence(
@@ -496,7 +599,7 @@ class ToolAdapter:
                 "uncertain",
                 True,
                 result=uncertain_result,
-                reason="The tool result is uncertain; consult the observed environment state.",
+                reason="The tool result is uncertain; recovery is disabled.",
                 approval=approval_decision,
             )
 

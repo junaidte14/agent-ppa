@@ -9,10 +9,13 @@ from research.benchmarks.loader import (
     condition_coverage,
     load_benchmark,
 )
-from research.config.profiles import list_profiles
+from research.config.profiles import list_ablation_profiles, list_profiles
 from research.experiments.reporting import (
+    write_check_report,
     write_csv_report,
+    write_evidence_jsonl,
     write_json_report,
+    write_summary_report,
 )
 from research.experiments.runner import ExperimentRunner
 
@@ -21,8 +24,8 @@ DEFAULT_OUTPUT_DIRECTORY = Path("research/results")
 
 
 def _print_profiles() -> None:
-    profiles = list_profiles()
-    print("Research execution profiles")
+    profiles = list_profiles() + list_ablation_profiles()
+    print("Research execution profiles and optional ablations")
     print("=" * 78)
     for profile in profiles:
         enabled = [
@@ -61,9 +64,7 @@ def _validate_benchmark() -> int:
 
 
 def _parse_profiles(value: str) -> list[str] | None:
-    if value.strip().lower() == "all":
-        return None
-    names = [item.strip() for item in value.split(",") if item.strip()]
+    names = [item.strip().lower() for item in value.split(",") if item.strip()]
     if not names:
         raise argparse.ArgumentTypeError(
             "Specify 'all' or a comma-separated list of profile names."
@@ -93,8 +94,21 @@ def _run(args: argparse.Namespace) -> int:
         result,
         output_directory / f"benchmark_trials_{timestamp}.csv",
     )
+    checks_path = write_check_report(
+        result,
+        output_directory / f"benchmark_checks_{timestamp}.csv",
+    )
+    evidence_path = write_evidence_jsonl(
+        result,
+        output_directory / f"benchmark_evidence_{timestamp}.jsonl",
+    )
+    summary_path = write_summary_report(
+        result,
+        output_directory / f"benchmark_summary_{timestamp}.json",
+    )
 
     print(f"Benchmark: {result.benchmark_name} v{result.benchmark_version}")
+    print(f"Dataset SHA-256: {result.dataset_sha256}")
     print(f"Persistence: {'PostgreSQL' if result.persisted else 'dry-run (not persisted)'}")
     print(f"Repetitions per scenario variant: {result.repetitions}")
     print()
@@ -112,8 +126,11 @@ def _run(args: argparse.Namespace) -> int:
         if item.experiment_id:
             print(f"  experiment_id={item.experiment_id}")
     print()
-    print(f"JSON report: {json_path}")
-    print(f"CSV report:  {csv_path}")
+    print(f"JSON report:     {json_path}")
+    print(f"Trial CSV:       {csv_path}")
+    print(f"Check CSV:       {checks_path}")
+    print(f"Evidence JSONL:  {evidence_path}")
+    print(f"Summary JSON:    {summary_path}")
     return 0
 
 
@@ -140,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--profiles",
         default="all",
-        help="Use 'all' or comma-separated profile names (default: all).",
+        help="Use 'all', 'ablations', or a comma-separated selection such as 'all,ablations'. Default: all.",
     )
     run_parser.add_argument(
         "--repetitions",

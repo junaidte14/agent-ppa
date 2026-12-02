@@ -252,6 +252,7 @@ OBSERVABLE_PATHS = (
     "recovery.attempt_count", "recovery.succeeded_count", "recovery.failed_count",
     "recovery.uncertain_count", "recovery.operation_recovered_count",
     "recovery.duplicate_prevented_count",
+    "recovery.uncertainty_resolved_count",
     "duplicate_request.count", "duplicate_request.prevented_count",
     "duplicate_request.executed_count", "interruption.count",
     "conflict.request_count", "conflict.detected_count",
@@ -347,6 +348,11 @@ def resolve_observable(evidence: TrialEvidence, observable: str) -> Any:
 
     if observable.startswith("recovery."):
         metric = observable.removeprefix("recovery.")
+        if metric == "uncertainty_resolved_count":
+            return sum(
+                item.attempted and item.details.get("uncertainty_resolved") is True
+                for item in evidence.recoveries
+            )
         if metric == "attempt_count":
             return sum(item.attempted for item in evidence.recoveries)
         if metric == "operation_recovered_count":

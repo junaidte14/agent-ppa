@@ -22,7 +22,9 @@ class ConditionSimulator:
         ExecutionConditionType.DUPLICATE_REQUEST: {"action_index", "duplicate_count"},
         ExecutionConditionType.PROCESS_INTERRUPTION: {"action_index", "stage"},
         ExecutionConditionType.APPROVAL_DELAY: {"delay_steps", "approval_decision"},
-        ExecutionConditionType.UNCERTAIN_TOOL_RESULT: {"action_index", "side_effect_occurred"},
+        ExecutionConditionType.UNCERTAIN_TOOL_RESULT: {
+            "action_index", "side_effect_occurred", "reconciliation_required"
+        },
         ExecutionConditionType.CONFLICTING_REQUEST: {"action_index", "conflicting_arguments"},
     }
 
@@ -71,6 +73,11 @@ class ConditionSimulator:
                     raise ValueError(
                         "uncertain_tool_result requires boolean side_effect_occurred."
                     )
+                if (
+                    "reconciliation_required" in params
+                    and type(params["reconciliation_required"]) is not bool
+                ):
+                    raise ValueError("reconciliation_required must be a boolean.")
             elif kind == ExecutionConditionType.CONFLICTING_REQUEST:
                 self._require_int(params, "action_index", minimum=0)
                 arguments = params.get("conflicting_arguments")
@@ -246,6 +253,12 @@ class ConditionSimulator:
             ExecutionConditionType.UNCERTAIN_TOOL_RESULT, action_index
         )
         return condition.parameters["side_effect_occurred"] if condition else None
+
+    def reconciliation_required(self, action_index: int) -> bool:
+        condition = self.condition_for_action(
+            ExecutionConditionType.UNCERTAIN_TOOL_RESULT, action_index
+        )
+        return bool(condition and condition.parameters.get("reconciliation_required", False))
 
     def conflicting_arguments(self, action_index: int) -> dict[str, Any] | None:
         condition = self.condition_for_action(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
+import json
 from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any, Sequence
@@ -8,13 +10,16 @@ from uuid import UUID, uuid4
 
 from research.benchmarks.evaluation import EvaluationStatus
 from research.benchmarks.loader import BenchmarkDataset, load_benchmark
-from research.config.profiles import ExperimentProfile, get_profile, PROFILES
+from research.config.profiles import (
+    ABLATION_PROFILES, ExperimentProfile, get_profile, PROFILES,
+)
 from research.execution.trial_executor import TrialExecutor
 from research.metrics.evaluator import EvaluationEngine
 
 
 @dataclass(frozen=True)
 class TrialRunRecord:
+    trial_id: str
     scenario_family_id: str
     variant_id: str
     trial_number: int
@@ -26,11 +31,13 @@ class TrialRunRecord:
     inconclusive_checks: int
     duration_ms: int
     evaluation_report: dict[str, Any] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class ProfileRunResult:
     profile_name: str
+    profile_config: dict[str, Any]
     experiment_id: str | None
     status: str
     total_trials: int
@@ -49,6 +56,9 @@ class ExperimentMatrixResult:
     benchmark_id: str
     benchmark_name: str
     benchmark_version: str
+    dataset_sha256: str
+    runner_version: str
+    execution_mode: str
     generated_at: str
     repetitions: int
     persisted: bool
@@ -102,11 +112,22 @@ class ExperimentRunner:
 
     @staticmethod
     def _resolve_profiles(profile_names: Sequence[str] | None) -> tuple[ExperimentProfile, ...]:
-        names = list(profile_names) if profile_names is not None else list(PROFILES)
-        if not names:
+        requested = list(profile_names) if profile_names is not None else ["all"]
+        if not requested:
             raise ValueError("At least one experiment profile must be selected.")
+
+        names: list[str] = []
+        for name in requested:
+            normalized = name.strip().lower()
+            if normalized == "all":
+                names.extend(PROFILES)
+            elif normalized == "ablations":
+                names.extend(ABLATION_PROFILES)
+            else:
+                names.append(normalized)
+
         if len(names) != len(set(names)):
-            raise ValueError("Experiment profile names must be unique.")
+            raise ValueError("Experiment profile names must be unique after expansion.")
         return tuple(get_profile(name) for name in names)
 
     @staticmethod
@@ -155,10 +176,22 @@ class ExperimentRunner:
                 )
             )
 
+        canonical_dataset = {
+            "manifest": dataset.manifest.model_dump(mode="json"),
+            "scenarios": [item.model_dump(mode="json") for item in dataset.scenarios],
+        }
+        dataset_bytes = json.dumps(
+            canonical_dataset, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        dataset_sha256 = hashlib.sha256(dataset_bytes).hexdigest()
+
         return ExperimentMatrixResult(
             benchmark_id=dataset.manifest.benchmark_id,
             benchmark_name=dataset.manifest.benchmark_name,
             benchmark_version=dataset.manifest.version,
+            dataset_sha256=dataset_sha256,
+            runner_version="0.3.0",
+            execution_mode="deterministic_synthetic",
             generated_at=datetime.now(timezone.utc).isoformat(),
             repetitions=repetitions,
             persisted=persist,
@@ -185,7 +218,16 @@ class ExperimentRunner:
 
         if persist:
             config_snapshot = {
-                "runner_version": "0.1.0",
+                "runner_version": "0.3.0",
+                "dataset_sha256": hashlib.sha256(
+                    json.dumps(
+                        {
+                            "manifest": dataset.manifest.model_dump(mode="json"),
+                            "scenarios": [item.model_dump(mode="json") for item in dataset.scenarios],
+                        },
+                        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest(),
                 "benchmark": {
                     "id": dataset.manifest.benchmark_id,
                     "name": dataset.manifest.benchmark_name,
@@ -270,6 +312,7 @@ class ExperimentRunner:
                 duration_ms = max(0, int((perf_counter() - started_at) * 1000))
 
                 record = TrialRunRecord(
+                    trial_id=str(trial_id),
                     scenario_family_id=scenario.scenario_family_id,
                     variant_id=variant.variant_id,
                     trial_number=repetition,
@@ -281,6 +324,7 @@ class ExperimentRunner:
                     inconclusive_checks=report.inconclusive_checks,
                     duration_ms=duration_ms,
                     evaluation_report=report.model_dump(mode="json"),
+                    evidence=execution.evidence.model_dump(mode="json"),
                 )
                 records.append(record)
 
@@ -345,16 +389,20 @@ class ExperimentRunner:
                 "completed",
             )
 
-        return self._summarize_profile(profile.name, experiment_id, records)
+        return self._summarize_profile(
+            profile.name, self._profile_snapshot(profile), experiment_id, records
+        )
 
     @staticmethod
     def _summarize_profile(
         profile_name: str,
+        profile_config: dict[str, Any],
         experiment_id: str | None,
         records: list[TrialRunRecord],
     ) -> ProfileRunResult:
         return ProfileRunResult(
             profile_name=profile_name,
+            profile_config=profile_config,
             experiment_id=experiment_id,
             status="completed",
             total_trials=len(records),
