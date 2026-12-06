@@ -19,12 +19,6 @@ export interface NavigationItem {
 
 export const navigation: NavigationItem[] = [
   {
-    label: "Dashboard",
-    icon: LayoutDashboard,
-    section: "WORKSPACE",
-    available: true,
-  },
-  {
     label: "Chat",
     icon: MessageSquare,
     section: "WORKSPACE",

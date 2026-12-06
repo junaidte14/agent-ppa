@@ -35,15 +35,15 @@ export default function ConversationList({
   isLoadingMore,
   onLoadMore,
 }: Props) {
-  const [editingConversationId, setEditingConversationId] = useState<
-    string | null
-  >(null);
+  const [editingConversationId, setEditingConversationId] =
+    useState<string | null>(null);
+
   const [draftTitle, setDraftTitle] = useState("");
   const [isSaving, setIsSaving] = useState(false);
 
-  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(
-    null,
-  );
+  const [confirmingDeleteId, setConfirmingDeleteId] =
+    useState<string | null>(null);
+
   const [isDeleting, setIsDeleting] = useState(false);
 
   function startEditing(conversation: ConversationSummary) {
@@ -60,26 +60,17 @@ export default function ConversationList({
   async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!editingConversationId || isSaving) {
-      return;
-    }
+    if (!editingConversationId || isSaving) return;
 
     const title = draftTitle.trim();
 
-    if (!title) {
-      return;
-    }
+    if (!title) return;
 
     const currentConversation = conversations.find(
       (conversation) => conversation.id === editingConversationId,
     );
 
-    if (!currentConversation) {
-      cancelEditing();
-      return;
-    }
-
-    if (title === currentConversation.title) {
+    if (!currentConversation || title === currentConversation.title) {
       cancelEditing();
       return;
     }
@@ -103,9 +94,7 @@ export default function ConversationList({
   }
 
   async function handleConfirmDelete() {
-    if (!confirmingDeleteId || isDeleting) {
-      return;
-    }
+    if (!confirmingDeleteId || isDeleting) return;
 
     setIsDeleting(true);
 
@@ -123,8 +112,10 @@ export default function ConversationList({
   return (
     <aside className="conversation-history">
       <div className="conversation-history-header">
-        <h2>History</h2>
-        <span>{totalConversations}</span>
+        <div className="conversation-history-heading">
+          <h2>Recent conversations</h2>
+          <span>{totalConversations}</span>
+        </div>
       </div>
 
       {error && (
@@ -134,149 +125,155 @@ export default function ConversationList({
       )}
 
       {isLoading ? (
-        <p>Loading conversations...</p>
+        <div className="conversation-history-message">
+          Loading conversations...
+        </div>
       ) : conversations.length === 0 ? (
-        <div>No conversations yet.</div>
+        <div className="conversation-history-empty">
+          <MessageSquare size={20} />
+          <p>No conversations yet</p>
+          <span>Your conversations will appear here.</span>
+        </div>
       ) : (
         <>
-        <div className="conversation-history-list">
-          {conversations.map((conversation) => {
-            const isEditing =
-              editingConversationId === conversation.id;
+          <div className="conversation-history-list">
+            {conversations.map((conversation) => {
+              const isEditing =
+                editingConversationId === conversation.id;
 
-            const isActive =
-              activeConversationId === conversation.id;
+              const isActive =
+                activeConversationId === conversation.id;
 
-            const isConfirmingDelete =
-              confirmingDeleteId === conversation.id;
+              const isConfirmingDelete =
+                confirmingDeleteId === conversation.id;
 
-            return (
-              <div
-                key={conversation.id}
-                className={`conversation-history-row ${
-                  isActive ? "active" : ""
-                }`}
-              >
-                {isEditing ? (
-                  <form
-                    className="conversation-rename-form"
-                    onSubmit={handleSubmit}
-                  >
-                    <input
-                      autoFocus
-                      type="text"
-                      value={draftTitle}
-                      maxLength={255}
-                      aria-label="Conversation title"
-                      onChange={(event) =>
-                        setDraftTitle(event.target.value)
-                      }
-                      disabled={isSaving}
-                    />
-
-                    <button
-                      type="submit"
-                      className="conversation-action-button"
-                      title="Save title"
-                      aria-label="Save title"
-                      disabled={isSaving || !draftTitle.trim()}
+              return (
+                <div
+                  key={conversation.id}
+                  className={`conversation-history-row ${
+                    isActive ? "is-active" : ""
+                  }`}
+                >
+                  {isEditing ? (
+                    <form
+                      className="conversation-rename-form"
+                      onSubmit={handleSubmit}
                     >
-                      <Check size={16} />
-                    </button>
+                      <input
+                        autoFocus
+                        type="text"
+                        value={draftTitle}
+                        maxLength={255}
+                        aria-label="Conversation title"
+                        onChange={(event) =>
+                          setDraftTitle(event.target.value)
+                        }
+                        disabled={isSaving}
+                      />
 
-                    <button
-                      type="button"
-                      className="conversation-action-button"
-                      title="Cancel editing"
-                      aria-label="Cancel editing"
-                      onClick={cancelEditing}
-                      disabled={isSaving}
-                    >
-                      <X size={16} />
-                    </button>
-                  </form>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className={`conversation-history-item ${
-                        isActive ? "active" : ""
-                      }`}
-                      onClick={() => onSelect(conversation.id)}
-                      disabled={isActive || isConfirmingDelete}
-                      title={conversation.title}
-                    >
-                      <MessageSquare size={16} />
-                      <span>{conversation.title}</span>
-                    </button>
+                      <button
+                        type="submit"
+                        className="conversation-action-button"
+                        title="Save title"
+                        aria-label="Save title"
+                        disabled={isSaving || !draftTitle.trim()}
+                      >
+                        <Check size={15} />
+                      </button>
 
-                    {isConfirmingDelete ? (
-                      <div className="conversation-delete-confirm">
-                        <span>Delete?</span>
+                      <button
+                        type="button"
+                        className="conversation-action-button"
+                        title="Cancel editing"
+                        aria-label="Cancel editing"
+                        onClick={cancelEditing}
+                        disabled={isSaving}
+                      >
+                        <X size={15} />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className={`conversation-history-item ${
+                          isActive ? "active" : ""
+                        }`}
+                        onClick={() => onSelect(conversation.id)}
+                        disabled={isActive || isConfirmingDelete}
+                        title={conversation.title}
+                      >
+                        <MessageSquare size={15} />
 
-                        <button
-                          type="button"
-                          className="conversation-action-button conversation-delete-confirm-button"
-                          title="Confirm deletion"
-                          aria-label="Confirm deletion"
-                          onClick={handleConfirmDelete}
-                          disabled={isDeleting}
-                        >
-                          <Check size={16} />
-                        </button>
+                        <span>{conversation.title}</span>
+                      </button>
 
-                        <button
-                          type="button"
-                          className="conversation-action-button"
-                          title="Cancel deletion"
-                          aria-label="Cancel deletion"
-                          onClick={() => setConfirmingDeleteId(null)}
-                          disabled={isDeleting}
-                        >
-                          <X size={16} />
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="conversation-action-button"
-                          title="Rename conversation"
-                          aria-label={`Rename ${conversation.title}`}
-                          onClick={() => startEditing(conversation)}
-                        >
-                          <Pencil size={15} />
-                        </button>
+                      {isConfirmingDelete ? (
+                        <div className="conversation-delete-confirm">
+                          <button
+                            type="button"
+                            className="conversation-action-button confirm-delete"
+                            title="Confirm deletion"
+                            aria-label="Confirm deletion"
+                            onClick={handleConfirmDelete}
+                            disabled={isDeleting}
+                          >
+                            <Check size={15} />
+                          </button>
 
-                        <button
-                          type="button"
-                          className="conversation-action-button conversation-delete-button"
-                          title="Delete conversation"
-                          aria-label={`Delete ${conversation.title}`}
-                          onClick={() =>
-                            startDeleteConfirmation(conversation.id)
-                          }
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        {conversations.length < totalConversations && (
+                          <button
+                            type="button"
+                            className="conversation-action-button"
+                            title="Cancel deletion"
+                            aria-label="Cancel deletion"
+                            onClick={() => setConfirmingDeleteId(null)}
+                            disabled={isDeleting}
+                          >
+                            <X size={15} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="conversation-actions">
+                          <button
+                            type="button"
+                            className="conversation-action-button"
+                            title="Rename conversation"
+                            aria-label={`Rename ${conversation.title}`}
+                            onClick={() => startEditing(conversation)}
+                          >
+                            <Pencil size={14} />
+                          </button>
+
+                          <button
+                            type="button"
+                            className="conversation-action-button conversation-delete-button"
+                            title="Delete conversation"
+                            aria-label={`Delete ${conversation.title}`}
+                            onClick={() =>
+                              startDeleteConfirmation(conversation.id)
+                            }
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {conversations.length < totalConversations && (
             <button
-                type="button"
-                className="conversation-load-more"
-                onClick={onLoadMore}
-                disabled={isLoadingMore}
+              type="button"
+              className="conversation-load-more"
+              onClick={onLoadMore}
+              disabled={isLoadingMore}
             >
-                {isLoadingMore ? "Loading..." : "Load more"}
+              {isLoadingMore ? "Loading..." : "Load more"}
             </button>
-        )}
+          )}
         </>
       )}
     </aside>

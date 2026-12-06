@@ -1,5 +1,6 @@
 
 import { useEffect, useRef, useState } from "react";
+
 import {
   MessageSquare,
   Plus,
@@ -11,13 +12,9 @@ import {
 
 import {
   getConversation,
-  getConversations,
   recoverConversation,
   retryConversation,
-  renameConversation,
-  deleteConversation,
   type ConversationMessage,
-  type ConversationSummary,
   type ConversationRecoveryResponse,
 } from "../../services/conversationService";
 
@@ -28,11 +25,13 @@ import {
   type ApprovalDecision,
 } from "../../services/chatService";
 
+import { useConversationContext } from "../../contexts/ConversationContext";
+
 import type { ChatMessage as ChatMessageType } from "./chat.types";
 
 import ChatInput from "./ChatInput";
 import ChatMessage from "./ChatMessage";
-import ConversationList from "./ConversationList";
+
 import { ApiError } from "../../services/apiClient";
 
 function createMessage(
@@ -53,7 +52,8 @@ function toChatMessages(
     .sort((a, b) => a.message_order - b.message_order)
     .filter(
       (message) =>
-        message.role === "user" || message.role === "assistant",
+        message.role === "user" ||
+        message.role === "assistant",
     )
     .map((message) => {
       const storedContent = message.message_data.content;
@@ -71,21 +71,10 @@ function toChatMessages(
         content,
       };
     })
-    .filter((message) => message.content.trim().length > 0);
+    .filter(
+      (message) => message.content.trim().length > 0,
+    );
 }
-
-/**
- * Extracts structured information from FastAPI's HTTP 429 response.
- *
- * Expected response:
- * {
- *   "detail": {
- *     "message": "...",
- *     "turn_id": "...",
- *     "conversation_id": "..."
- *   }
- * }
- */
 
 function getRateLimitConversationId(
   error: ApiError,
@@ -96,7 +85,9 @@ function getRateLimitConversationId(
     return null;
   }
 
-  const detail = (body as Record<string, unknown>).detail;
+  const detail = (
+    body as Record<string, unknown>
+  ).detail;
 
   if (!detail || typeof detail !== "object") {
     return null;
@@ -147,44 +138,48 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   const [conversationId, setConversationId] = useState<string>();
 
-  const [conversations, setConversations] = useState<
-    ConversationSummary[]
-  >([]);
-
-  const [isLoadingConversations, setIsLoadingConversations] =
-    useState(true);
-
   const [isLoadingConversation, setIsLoadingConversation] =
     useState(false);
 
-  const [isRecoveringTurn, setIsRecoveringTurn] = useState(false);
-  const [isRetryingTurn, setIsRetryingTurn] = useState(false);
+  const [isRecoveringTurn, setIsRecoveringTurn] =
+    useState(false);
 
-  const [isWaitingForRetry, setIsWaitingForRetry] = useState(false);
-  const [retryAfterAt, setRetryAfterAt] = useState<string | null>(
-    null,
-  );
+  const [isRetryingTurn, setIsRetryingTurn] =
+    useState(false);
 
-  const [isRetryDeadlineReached, setIsRetryDeadlineReached] = useState(false);
+  const [isWaitingForRetry, setIsWaitingForRetry] =
+    useState(false);
+
+  const [retryAfterAt, setRetryAfterAt] =
+    useState<string | null>(null);
+
+  const [isRetryDeadlineReached, setIsRetryDeadlineReached] =
+    useState(false);
 
   const [isSending, setIsSending] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
-  const [historyError, setHistoryError] = useState<string | null>(null);
 
-  const [totalConversations, setTotalConversations] = useState(0);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [activeApproval, setActiveApproval] =
+    useState<Approval | null>(null);
 
-  const [activeApproval, setActiveApproval] = useState<Approval | null>(
-    null,
-  );
+  const [isDecidingApproval, setIsDecidingApproval] =
+    useState(false);
 
-  const [isDecidingApproval, setIsDecidingApproval] = useState(false);
+  const [
+    approvalDecisionToRetry,
+    setApprovalDecisionToRetry,
+  ] = useState<ApprovalDecision | null>(null);
 
-  const [approvalDecisionToRetry, setApprovalDecisionToRetry] =
-    useState<ApprovalDecision | null>(null);
+  const {
+    selectedConversationId,
+    selectConversation,
+    clearSelectedConversation,
+    refreshConversations,
+  } = useConversationContext();
 
-  // Prevent an older conversation request from replacing a newer selection.
+  // Prevent an older conversation request from replacing
+  // a newer selection.
   const conversationRequestId = useRef(0);
 
   useEffect(() => {
@@ -193,7 +188,6 @@ export default function ChatPage() {
       return;
     }
 
-    // No known deadline means we cannot safely enable retry.
     if (!retryAfterAt) {
       setIsRetryDeadlineReached(false);
       return;
@@ -201,7 +195,6 @@ export default function ChatPage() {
 
     const deadline = new Date(retryAfterAt).getTime();
 
-    // An invalid deadline must not enable retry.
     if (!Number.isFinite(deadline)) {
       setIsRetryDeadlineReached(false);
       return;
@@ -225,29 +218,11 @@ export default function ChatPage() {
     };
   }, [isWaitingForRetry, retryAfterAt]);
 
-  async function refreshConversations() {
-    try {
-      const result = await getConversations(20, 0);
-
-      setConversations(result.items);
-      setTotalConversations(result.total);
-      setHistoryError(null);
-    } catch (err) {
-      setHistoryError(
-        err instanceof Error
-          ? err.message
-          : "Could not load conversation history.",
-      );
-    }
-  }
-
   async function refreshTranscript(
-    selectedConversationId: string,
+    selectedId: string,
     requestId?: number,
   ) {
-    const conversation = await getConversation(
-      selectedConversationId,
-    );
+    const conversation = await getConversation(selectedId);
 
     if (
       requestId !== undefined &&
@@ -290,112 +265,40 @@ export default function ChatPage() {
     }
   }
 
-  useEffect(() => {
-    let active = true;
-
-    async function loadConversations() {
-      try {
-        const result = await getConversations(20, 0);
-
-        if (!active) return;
-
-        setConversations(result.items);
-        setTotalConversations(result.total);
-        setHistoryError(null);
-      } catch (err) {
-        if (!active) return;
-
-        setHistoryError(
-          err instanceof Error
-            ? err.message
-            : "Could not load conversation history.",
-        );
-      } finally {
-        if (active) {
-          setIsLoadingConversations(false);
-        }
-      }
-    }
-
-    void loadConversations();
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  async function handleLoadMoreConversations() {
-    if (
-      isLoadingMore ||
-      conversations.length >= totalConversations
-    ) {
-      return;
-    }
-
-    setIsLoadingMore(true);
-    setHistoryError(null);
-
-    try {
-      const result = await getConversations(
-        20,
-        conversations.length,
-      );
-
-      setConversations((current) => {
-        const existingIds = new Set(
-          current.map((conversation) => conversation.id),
-        );
-
-        const newItems = result.items.filter(
-          (conversation) => !existingIds.has(conversation.id),
-        );
-
-        return [...current, ...newItems];
-      });
-
-      setTotalConversations(result.total);
-    } catch (err) {
-      setHistoryError(
-        err instanceof Error
-          ? err.message
-          : "Could not load more conversations.",
-      );
-    } finally {
-      setIsLoadingMore(false);
-    }
-  }
-
   async function recoverSelectedConversation(
-    selectedConversationId: string,
+    selectedId: string,
     requestId: number,
   ) {
     setIsRecoveringTurn(true);
 
     try {
-      const recovery = await recoverConversation(
-        selectedConversationId,
-      );
+      const recovery = await recoverConversation(selectedId);
 
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       applyRecoveryResult(recovery);
 
-      // Recovery may have persisted additional messages.
-      await refreshTranscript(selectedConversationId, requestId);
+      await refreshTranscript(selectedId, requestId);
 
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       setApprovalDecisionToRetry(null);
       setError(null);
     } catch (err) {
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       if (err instanceof ApiError && err.isRateLimited) {
         setIsWaitingForRetry(true);
+
         setRetryAfterAt(
           calculateRetryDeadline(err.retryAfterSeconds),
         );
-
       } else {
         setError(
           err instanceof Error
@@ -411,7 +314,7 @@ export default function ChatPage() {
   }
 
   async function handleSelectConversation(
-    selectedConversationId: string,
+    selectedId: string,
   ) {
     if (
       isSending ||
@@ -420,10 +323,23 @@ export default function ChatPage() {
       isRetryingTurn ||
       isDecidingApproval
     ) {
+      // Restore the currently loaded conversation in the Sidebar.
+      if (conversationId) {
+        selectConversation(conversationId);
+      } else {
+        clearSelectedConversation();
+      }
+
+      setError(
+        "Please wait until the current agent operation finishes before switching conversations.",
+      );
+
       return;
     }
 
-    if (selectedConversationId === conversationId) return;
+    if (selectedId === conversationId) {
+      return;
+    }
 
     const requestId = ++conversationRequestId.current;
 
@@ -435,19 +351,17 @@ export default function ChatPage() {
     setApprovalDecisionToRetry(null);
 
     try {
-      const conversation = await getConversation(
-        selectedConversationId,
-      );
+      const conversation = await getConversation(selectedId);
 
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       setConversationId(conversation.id);
       setMessages(toChatMessages(conversation.messages));
 
-      // The recovery endpoint inspects persisted state.
-      // A waiting_for_retry turn is not automatically retried.
       await recoverSelectedConversation(
-        selectedConversationId,
+        selectedId,
         requestId,
       );
     } catch (err) {
@@ -457,12 +371,73 @@ export default function ChatPage() {
             ? err.message
             : "Could not load this conversation.",
         );
+
+        // Restore the previously loaded selection.
+        if (conversationId) {
+          selectConversation(conversationId);
+        } else {
+          clearSelectedConversation();
+        }
       }
     } finally {
       if (requestId === conversationRequestId.current) {
         setIsLoadingConversation(false);
       }
     }
+  }
+
+  // Sidebar selection drives conversation loading.
+  useEffect(() => {
+    if (selectedConversationId) {
+      if (selectedConversationId !== conversationId) {
+        void handleSelectConversation(selectedConversationId);
+      }
+
+      return;
+    }
+
+    // A cleared selection means the user wants a new chat.
+    if (conversationId) {
+      resetChatState();
+    }
+
+    // Selection changes are the trigger for this effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedConversationId]);
+
+  function resetChatState() {
+    conversationRequestId.current += 1;
+
+    setMessages([]);
+    setConversationId(undefined);
+
+    setActiveApproval(null);
+    setApprovalDecisionToRetry(null);
+
+    setIsWaitingForRetry(false);
+    setRetryAfterAt(null);
+    setIsRetryDeadlineReached(false);
+
+    setError(null);
+
+    setIsLoadingConversation(false);
+    setIsRecoveringTurn(false);
+    setIsRetryingTurn(false);
+  }
+
+  function startNewConversation() {
+    if (
+      isSending ||
+      isLoadingConversation ||
+      isRecoveringTurn ||
+      isRetryingTurn ||
+      isDecidingApproval
+    ) {
+      return;
+    }
+
+    resetChatState();
+    clearSelectedConversation();
   }
 
   async function handleSend(message: string) {
@@ -496,6 +471,7 @@ export default function ChatPage() {
       });
 
       setConversationId(response.conversation_id);
+      selectConversation(response.conversation_id);
 
       if (response.status === "approval_required") {
         if (!response.approval) {
@@ -515,22 +491,23 @@ export default function ChatPage() {
       await refreshConversations();
     } catch (err) {
       if (err instanceof ApiError && err.isRateLimited) {
-        const preservedConversationId = getRateLimitConversationId(err) ?? conversationId;
+        const preservedConversationId =
+          getRateLimitConversationId(err) ?? conversationId;
 
         if (preservedConversationId) {
           setConversationId(preservedConversationId);
+          selectConversation(preservedConversationId);
 
           setIsWaitingForRetry(true);
+
           setRetryAfterAt(
             calculateRetryDeadline(err.retryAfterSeconds),
           );
 
-          // Replace optimistic messages with the authoritative
-          // persisted transcript. This avoids duplicate user messages.
           try {
             await refreshTranscript(preservedConversationId);
           } catch {
-            // Keep the optimistic message visible if transcript
+            // Keep the optimistic message if transcript
             // retrieval temporarily fails.
           }
         } else {
@@ -538,7 +515,6 @@ export default function ChatPage() {
             "The provider rate-limited the request, but the server did not return a conversation ID. Refresh your conversation history to locate the preserved turn.",
           );
         }
-
       } else {
         setError(
           err instanceof Error
@@ -564,42 +540,42 @@ export default function ChatPage() {
       return;
     }
 
-    const selectedConversationId = conversationId;
+    const selectedId = conversationId;
     const requestId = conversationRequestId.current;
 
     setIsRetryingTurn(true);
     setError(null);
 
     try {
-      const response = await retryConversation(
-        selectedConversationId,
-      );
+      const response = await retryConversation(selectedId);
 
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       applyRecoveryResult(response);
 
-      await refreshTranscript(
-        selectedConversationId,
-        requestId,
-      );
+      await refreshTranscript(selectedId, requestId);
 
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       setApprovalDecisionToRetry(null);
       setError(null);
 
       await refreshConversations();
     } catch (err) {
-      if (requestId !== conversationRequestId.current) return;
+      if (requestId !== conversationRequestId.current) {
+        return;
+      }
 
       if (err instanceof ApiError && err.isRateLimited) {
-        // The backend has preserved the waiting_for_retry state.
         setIsWaitingForRetry(true);
+
         setRetryAfterAt(
           calculateRetryDeadline(err.retryAfterSeconds),
         );
-
       } else {
         setError(
           err instanceof Error
@@ -619,7 +595,9 @@ export default function ChatPage() {
   async function handleApprovalDecision(
     decision: ApprovalDecision,
   ) {
-    if (!activeApproval || isDecidingApproval) return;
+    if (!activeApproval || isDecidingApproval) {
+      return;
+    }
 
     if (
       approvalDecisionToRetry !== null &&
@@ -629,7 +607,7 @@ export default function ChatPage() {
     }
 
     const decidedApproval = activeApproval;
-    const selectedConversationId = conversationId;
+    const selectedId = conversationId;
 
     setIsDecidingApproval(true);
     setError(null);
@@ -640,8 +618,6 @@ export default function ChatPage() {
         decision,
       );
 
-      // The decision has been accepted by the backend.
-      // Do not allow the opposite decision to be submitted.
       setApprovalDecisionToRetry(null);
 
       if (response.status === "approval_required") {
@@ -656,15 +632,12 @@ export default function ChatPage() {
         setActiveApproval(null);
       }
 
-      if (selectedConversationId) {
+      if (selectedId) {
         try {
-          const updatedConversation = await getConversation(
-            selectedConversationId,
-          );
+          const updatedConversation =
+            await getConversation(selectedId);
 
-          if (
-            selectedConversationId === conversationId
-          ) {
+          if (selectedId === conversationId) {
             setMessages(
               toChatMessages(updatedConversation.messages),
             );
@@ -681,11 +654,10 @@ export default function ChatPage() {
       await refreshConversations();
     } catch (err) {
       if (err instanceof ApiError && err.isRateLimited) {
-        // The approval decision may already be persisted.
-        // The agent turn is now waiting for a provider retry.
         setActiveApproval(null);
         setApprovalDecisionToRetry(null);
         setIsWaitingForRetry(true);
+
         setRetryAfterAt(
           calculateRetryDeadline(err.retryAfterSeconds),
         );
@@ -705,123 +677,6 @@ export default function ChatPage() {
     }
   }
 
-  async function handleDeleteConversation(
-    deletedId: string,
-  ): Promise<boolean> {
-    if (
-      isSending ||
-      isLoadingConversation ||
-      isRecoveringTurn ||
-      isRetryingTurn ||
-      isDecidingApproval
-    ) {
-      return false;
-    }
-
-    setHistoryError(null);
-
-    try {
-      await deleteConversation(deletedId);
-
-      setConversations((current) =>
-        current.filter(
-          (conversation) => conversation.id !== deletedId,
-        ),
-      );
-
-      if (deletedId === conversationId) {
-        conversationRequestId.current += 1;
-
-        setConversationId(undefined);
-        setMessages([]);
-        setActiveApproval(null);
-        setApprovalDecisionToRetry(null);
-        setIsWaitingForRetry(false);
-        setRetryAfterAt(null);
-        setError(null);
-        setTotalConversations((current) =>
-          Math.max(0, current - 1),
-        );
-        setIsLoadingConversation(false);
-        setIsRecoveringTurn(false);
-        setIsRetryingTurn(false);
-      }
-
-      return true;
-    } catch (err) {
-      setHistoryError(
-        err instanceof Error
-          ? err.message
-          : "Could not delete the conversation.",
-      );
-
-      return false;
-    }
-  }
-
-  async function handleRenameConversation(
-    selectedConversationId: string,
-    title: string,
-  ): Promise<boolean> {
-    setHistoryError(null);
-
-    try {
-      const updatedConversation = await renameConversation(
-        selectedConversationId,
-        title,
-      );
-
-      setConversations((current) =>
-        current
-          .map((conversation) =>
-            conversation.id === selectedConversationId
-              ? updatedConversation
-              : conversation,
-          )
-          .sort(
-            (a, b) =>
-              new Date(b.updated_at).getTime() -
-              new Date(a.updated_at).getTime(),
-          ),
-      );
-
-      return true;
-    } catch (err) {
-      setHistoryError(
-        err instanceof Error
-          ? err.message
-          : "Could not rename the conversation.",
-      );
-
-      return false;
-    }
-  }
-
-  function startNewConversation() {
-    if (
-      isSending ||
-      isLoadingConversation ||
-      isRecoveringTurn ||
-      isRetryingTurn ||
-      isDecidingApproval
-    ) {
-      return;
-    }
-
-    conversationRequestId.current += 1;
-
-    setMessages([]);
-    setConversationId(undefined);
-    setActiveApproval(null);
-    setApprovalDecisionToRetry(null);
-    setIsWaitingForRetry(false);
-    setRetryAfterAt(null);
-    setError(null);
-    setIsLoadingConversation(false);
-    setIsRecoveringTurn(false);
-    setIsRetryingTurn(false);
-  }
-
   const chatDisabled =
     isSending ||
     isLoadingConversation ||
@@ -839,7 +694,9 @@ export default function ChatPage() {
       <header className="chat-header">
         <div>
           <h1>Chat</h1>
-          <p>Work with your Personal Productivity Assistant.</p>
+          <p>
+            Work with your Personal Productivity Assistant.
+          </p>
         </div>
 
         <button
@@ -859,19 +716,6 @@ export default function ChatPage() {
       </header>
 
       <div className="chat-workspace">
-        <ConversationList
-          conversations={conversations}
-          activeConversationId={conversationId}
-          isLoading={isLoadingConversations}
-          error={historyError}
-          onSelect={handleSelectConversation}
-          onRename={handleRenameConversation}
-          onDelete={handleDeleteConversation}
-          totalConversations={totalConversations}
-          isLoadingMore={isLoadingMore}
-          onLoadMore={handleLoadMoreConversations}
-        />
-
         <div className="chat-panel">
           <div className="chat-messages">
             {isLoadingConversation ? (
@@ -901,14 +745,20 @@ export default function ChatPage() {
 
             {isRecoveringTurn && (
               <div className="chat-typing-indicator">
-                <Loader2 size={15} className="approval-spinner" />
+                <Loader2
+                  size={15}
+                  className="approval-spinner"
+                />
                 Recovering your previous agent turn...
               </div>
             )}
 
             {isRetryingTurn && (
               <div className="chat-typing-indicator">
-                <Loader2 size={15} className="approval-spinner" />
+                <Loader2
+                  size={15}
+                  className="approval-spinner"
+                />
                 Retrying your agent turn...
               </div>
             )}
@@ -945,7 +795,10 @@ export default function ChatPage() {
                     }
                   >
                     {isRetryingTurn && (
-                      <Loader2 size={16} className="approval-spinner" />
+                      <Loader2
+                        size={16}
+                        className="approval-spinner"
+                      />
                     )}
 
                     {isRetryingTurn

@@ -1,13 +1,16 @@
+
 import {
   BrainCircuit,
   ChevronDown,
-  CircleHelp,
   Settings,
   X,
 } from "lucide-react";
 
 import { navigation, navigationSections } from "../../app/navigation";
 import type { Navigate, Page } from "../../types/navigation";
+
+import ConversationList from "../../features/chat/ConversationList";
+import { useConversationContext } from "../../contexts/ConversationContext";
 
 interface SidebarProps {
   activePage: Page;
@@ -22,6 +25,40 @@ export default function Sidebar({
   sidebarOpen,
   closeSidebar,
 }: SidebarProps) {
+  const {
+    conversations,
+    selectedConversationId,
+    isLoadingConversations,
+    historyError,
+    totalConversations,
+    isLoadingMore,
+    selectConversation,
+    clearSelectedConversation,
+    loadMoreConversations,
+    renameConversationById,
+    deleteConversationById,
+  } = useConversationContext();
+
+  function handleSelectConversation(id: string) {
+    selectConversation(id);
+    navigate("Chat");
+  }
+
+  async function handleDeleteConversation(
+    id: string,
+  ): Promise<boolean> {
+    const succeeded = await deleteConversationById(id);
+
+    if (
+      succeeded &&
+      selectedConversationId === id
+    ) {
+      clearSelectedConversation();
+    }
+
+    return succeeded;
+  }
+
   return (
     <>
       {sidebarOpen && (
@@ -88,7 +125,6 @@ export default function Sidebar({
                       disabled={!item.available}
                     >
                       <Icon size={18} />
-
                       <span>{item.label}</span>
 
                       {!item.available && (
@@ -102,18 +138,24 @@ export default function Sidebar({
           })}
         </nav>
 
+        <div className="sidebar-conversations">
+          <ConversationList
+            conversations={conversations}
+            activeConversationId={
+              selectedConversationId ?? undefined
+            }
+            isLoading={isLoadingConversations}
+            error={historyError}
+            onSelect={handleSelectConversation}
+            onRename={renameConversationById}
+            onDelete={handleDeleteConversation}
+            totalConversations={totalConversations}
+            isLoadingMore={isLoadingMore}
+            onLoadMore={loadMoreConversations}
+          />
+        </div>
+
         <div className="sidebar-bottom">
-          <div className="help-card">
-            <div className="help-icon">
-              <CircleHelp size={19} />
-            </div>
-
-            <strong>Need assistance?</strong>
-
-            <span>
-              Your personal assistant is here to help.
-            </span>
-          </div>
 
           <button
             className={`nav-item ${

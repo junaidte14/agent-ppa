@@ -1,6 +1,5 @@
 
 export type Page =
-  | "Dashboard"
   | "Chat"
   | "Notes"
   | "Activity"
