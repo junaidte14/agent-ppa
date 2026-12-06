@@ -528,7 +528,6 @@
 }
 
 .chat-message-bubble {
-  max-width: min(85%, 760px);
   min-width: 0;
   padding: 13px 16px;
   border-radius: 13px;

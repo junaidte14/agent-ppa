@@ -3,7 +3,6 @@ import type { LucideIcon } from "lucide-react";
 
 import {
   Activity,
-  LayoutDashboard,
   MessageSquare,
   NotebookPen,
 } from "lucide-react";
