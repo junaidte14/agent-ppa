@@ -513,3 +513,6 @@
     padding: 25px 17px 35px;
   }
 }
+
+/* Authenticated application refinements */
+.app-loading{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#f5f7fc;color:#7b899f;font-size:12px}.loading-mark{width:54px;height:54px;border-radius:16px;display:grid;place-items:center;background:#3478ef;color:#fff;font-weight:800;font-size:17px;box-shadow:0 8px 24px #3478ef35}.sidebar-logout{border:0;background:transparent;color:#a8b9d2;padding:7px;border-radius:7px;cursor:pointer}.sidebar-logout:hover{background:#29466e;color:#fff}.sidebar-footer .user-copy strong{max-width:135px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.page-content{padding-top:0}.main-area{display:flex;flex-direction:column;min-height:100vh}.page-content{width:100%;flex:1}

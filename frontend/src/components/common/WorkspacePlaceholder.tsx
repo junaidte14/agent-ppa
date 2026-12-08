@@ -9,7 +9,6 @@ interface WorkspacePlaceholderProps {
 }
 
 const descriptions: Record<Page, string> = {
-  Dashboard: "",
   Chat: "Your conversational interface connects to the existing PPA agent.",
   Notes: "The Notes Management interface will connect to our existing PostgreSQL-backed Notes services.",
   Activity: "A detailed view of agent executions, tool calls and operation history will be developed here.",
@@ -48,7 +47,7 @@ export default function WorkspacePlaceholder({
       ) : (
         <button
           className="primary-button"
-          onClick={() => navigate("Dashboard")}
+          onClick={() => navigate("Chat")}
         >
           Back to dashboard
           <ArrowRight size={17} />
