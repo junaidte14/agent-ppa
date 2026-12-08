@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.dependencies.chat import get_agent_execution_service
+from api.dependencies.auth import get_current_user
 from api.routes import conversations as conversations_route
 from api.routes.conversations import router
 from services.agent_turn_service import InvalidAgentTurnStateError
@@ -18,11 +19,11 @@ class FakeTurnService:
         self.get_active_calls = 0
         self.get_turn_calls = []
 
-    def get_active_turn(self, conversation_id):
+    def get_active_turn(self, conversation_id, **kwargs):
         self.get_active_calls += 1
         return self.active_turn
 
-    def get_turn(self, turn_id):
+    def get_turn(self, turn_id, **kwargs):
         self.get_turn_calls.append(turn_id)
 
         if (
@@ -71,16 +72,21 @@ def conversation_id():
 
 
 @pytest.fixture
-def app(monkeypatch, conversation_id):
+def app(monkeypatch, conversation_id, isolated_test_tenant):
     application = FastAPI()
     application.include_router(router)
+
+    async def fake_current_user():
+        return {"id": isolated_test_tenant, "email": "api-test@example.test",
+                "full_name": "API Test", "role": "user"}
+    application.dependency_overrides[get_current_user] = fake_current_user
 
     monkeypatch.setattr(
         conversations_route.conversation_service,
         "get_conversation",
-        lambda requested_id: (
+        lambda requested_id=None, **kwargs: (
             {"id": str(conversation_id)}
-            if requested_id == conversation_id
+            if kwargs.get("conversation_id", requested_id) == conversation_id
             else None
         ),
     )
@@ -336,7 +342,7 @@ def test_recovery_does_not_resume_if_active_turn_changes(
     turns = iter([first_turn, second_turn])
 
     service.turn_service.get_active_turn = (
-        lambda requested_id: next(turns)
+        lambda requested_id=None, **kwargs: next(turns)
     )
 
     install_execution_service(app, service)
@@ -559,7 +565,7 @@ def test_retry_rejects_if_active_turn_changes(
     turns = iter([first_turn, second_turn])
 
     service.turn_service.get_active_turn = (
-        lambda requested_id: next(turns)
+        lambda requested_id=None, **kwargs: next(turns)
     )
 
     install_execution_service(app, service)

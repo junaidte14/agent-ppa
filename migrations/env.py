@@ -6,7 +6,6 @@ from alembic import context
 from database.base import Base
 from database.connection import DATABASE_URL, engine
 import database.models  # noqa: F401
-import research.models  # noqa: F401
 
 
 config = context.config

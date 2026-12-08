@@ -21,11 +21,15 @@ from database.base import Base
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
 
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
     __table_args__ = (
-        UniqueConstraint(
-            "idempotency_key",
-            name="uq_approval_requests_idempotency_key",
-        ),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_approval_requests_user_id_idempotency_key"),
         CheckConstraint(
             "decision IN ('pending', 'approved', 'rejected')",
             name="ck_approval_requests_decision",

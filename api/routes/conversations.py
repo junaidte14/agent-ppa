@@ -2,6 +2,7 @@
 import logging
 from uuid import UUID
 
+from api.dependencies.auth import get_current_user
 from fastapi import (
     APIRouter,
     Depends,
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/conversations",
     tags=["Conversations"],
+    dependencies=[Depends(get_current_user)],
 )
 
 def _recovery_response(
@@ -95,9 +97,11 @@ def _recovery_response(
 def list_conversations(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     try:
         return conversation_service.list_conversations(
+            user_id=current_user["id"],
             limit=limit,
             offset=offset,
         )
@@ -112,9 +116,13 @@ def list_conversations(
     "/{conversation_id}",
     response_model=ConversationDetail,
 )
-def get_conversation(conversation_id: UUID):
+def get_conversation(
+    conversation_id: UUID,
+    current_user: dict = Depends(get_current_user),
+):
     conversation = conversation_service.get_conversation(
-        conversation_id
+        user_id=current_user["id"],
+        conversation_id=conversation_id,
     )
 
     if conversation is None:
@@ -132,6 +140,7 @@ def get_conversation(conversation_id: UUID):
 )
 def recover_conversation(
     conversation_id: UUID,
+    current_user: dict = Depends(get_current_user),
     execution_service: AgentExecutionService = Depends(
         get_agent_execution_service
     ),
@@ -145,7 +154,8 @@ def recover_conversation(
     """
 
     conversation = conversation_service.get_conversation(
-        conversation_id
+        user_id=current_user["id"],
+        conversation_id=conversation_id,
     )
 
     if conversation is None:
@@ -157,7 +167,7 @@ def recover_conversation(
     turn_service = execution_service.turn_service
 
     turn = turn_service.get_active_turn(
-        conversation_id
+        user_id=current_user["id"], conversation_id=conversation_id
     )
 
     if turn is None:
@@ -172,7 +182,7 @@ def recover_conversation(
         # Recheck after acquiring the lock. Another request may have
         # completed or otherwise changed the turn while we waited.
         turn = turn_service.get_active_turn(
-            conversation_id
+            user_id=current_user["id"], conversation_id=conversation_id
         )
 
         if turn is None:
@@ -202,7 +212,7 @@ def recover_conversation(
             # The recovery result may contain only the turn status.
             # Read the persisted deadline from PostgreSQL instead.
             if result.get("status") == "waiting_for_retry":
-                latest_turn = turn_service.get_turn(current_turn_id)
+                latest_turn = turn_service.get_turn(user_id=current_user["id"], turn_id=current_turn_id)
 
                 if latest_turn is None:
                     raise AgentTurnNotFoundError(
@@ -281,6 +291,7 @@ def recover_conversation(
 )
 def retry_conversation(
     conversation_id: UUID,
+    current_user: dict = Depends(get_current_user),
     execution_service: AgentExecutionService = Depends(
         get_agent_execution_service
     ),
@@ -293,7 +304,8 @@ def retry_conversation(
     """
 
     conversation = conversation_service.get_conversation(
-        conversation_id
+        user_id=current_user["id"],
+        conversation_id=conversation_id,
     )
 
     if conversation is None:
@@ -305,7 +317,7 @@ def retry_conversation(
     turn_service = execution_service.turn_service
 
     turn = turn_service.get_active_turn(
-        conversation_id
+        user_id=current_user["id"], conversation_id=conversation_id
     )
 
     if turn is None:
@@ -319,7 +331,7 @@ def retry_conversation(
     with get_turn_lock(turn_id):
         # Re-read under the lock to avoid retrying stale state.
         turn = turn_service.get_active_turn(
-            conversation_id
+            user_id=current_user["id"], conversation_id=conversation_id
         )
 
         if turn is None:
@@ -426,9 +438,11 @@ def retry_conversation(
 def rename_conversation(
     conversation_id: UUID,
     request: ConversationRenameRequest,
+    current_user: dict = Depends(get_current_user),
 ):
     try:
         conversation = conversation_service.rename_conversation(
+            user_id=current_user["id"],
             conversation_id=conversation_id,
             title=request.title,
         )
@@ -451,9 +465,13 @@ def rename_conversation(
     "/{conversation_id}",
     status_code=status.HTTP_204_NO_CONTENT,
 )
-def delete_conversation(conversation_id: UUID):
+def delete_conversation(
+    conversation_id: UUID,
+    current_user: dict = Depends(get_current_user),
+):
     deleted = conversation_service.delete_conversation(
-        conversation_id
+        user_id=current_user["id"],
+        conversation_id=conversation_id,
     )
 
     if not deleted:

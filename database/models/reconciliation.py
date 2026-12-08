@@ -22,6 +22,13 @@ from database.base import Base
 class OperationReconciliation(Base):
     __tablename__ = "operation_reconciliations"
 
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
     __table_args__ = (
         CheckConstraint(
             "decision IN ('completed', 'failed')",
@@ -54,7 +61,7 @@ class OperationReconciliation(Base):
         ForeignKey(
             "operations.id",
             name="fk_reconciliations_operation_id_operations",
-            ondelete="RESTRICT",
+            ondelete="CASCADE",
         ),
         nullable=False,
     )

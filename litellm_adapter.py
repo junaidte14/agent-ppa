@@ -126,9 +126,25 @@ class LiteLLMAdapter:
         self,
         model: str | None = None,
         num_retries: int = 2,
+        api_key: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
     ):
         self.model = model or settings.model
         self.num_retries = num_retries
+        self.api_key = api_key
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+
+    def _provider_kwargs(self) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        if self.api_key:
+            values["api_key"] = self.api_key
+        if self.temperature is not None:
+            values["temperature"] = self.temperature
+        if self.max_tokens is not None:
+            values["max_tokens"] = self.max_tokens
+        return values
 
     def complete(
         self,
@@ -140,6 +156,7 @@ class LiteLLMAdapter:
                 messages=messages,
                 timeout=30,
                 num_retries=self.num_retries,
+                **self._provider_kwargs(),
             )
 
         except LLMRateLimitError:
@@ -170,6 +187,7 @@ class LiteLLMAdapter:
                 tool_choice="auto",
                 timeout=30,
                 num_retries=self.num_retries,
+                **self._provider_kwargs(),
             )
 
         except LLMRateLimitError:

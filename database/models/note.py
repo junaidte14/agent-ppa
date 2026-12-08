@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    ForeignKey,
     CheckConstraint,
     DateTime,
     String,
@@ -17,6 +18,13 @@ from database.base import Base
 
 class Note(Base):
     __tablename__ = "notes"
+
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
 
     __table_args__ = (
         CheckConstraint(

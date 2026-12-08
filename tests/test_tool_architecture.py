@@ -42,11 +42,13 @@ class PostgreSQLTestIdempotencyStore:
         idempotency_key,
         tool_name=None,
         arguments=None,
+        user_id=None,
     ):
         return self.service.lookup(
             self._key(idempotency_key),
             tool_name,
             arguments,
+            user_id=user_id,
         )
 
     def claim(
@@ -55,12 +57,14 @@ class PostgreSQLTestIdempotencyStore:
         tool_name,
         arguments,
         lease_duration_seconds=60,
+        user_id=None,
     ):
         return self.service.claim(
             self._key(idempotency_key),
             tool_name,
             arguments,
             lease_duration_seconds,
+            user_id=user_id,
         )
 
     def finish(
@@ -69,12 +73,14 @@ class PostgreSQLTestIdempotencyStore:
         lease_token,
         result,
         status="completed",
+        user_id=None,
     ):
         return self.service.finish(
             self._key(idempotency_key),
             lease_token,
             result,
             status,
+            user_id=user_id,
         )
 
     def renew_lease(
@@ -82,11 +88,13 @@ class PostgreSQLTestIdempotencyStore:
         idempotency_key,
         lease_token,
         lease_duration_seconds=60,
+        user_id=None,
     ):
         return self.service.renew_lease(
             self._key(idempotency_key),
             lease_token,
             lease_duration_seconds,
+            user_id=user_id,
         )
 
     def cancel(
@@ -94,11 +102,13 @@ class PostgreSQLTestIdempotencyStore:
         idempotency_key,
         lease_token,
         result="Tool execution cancelled by user.",
+        user_id=None,
     ):
         return self.service.cancel(
             self._key(idempotency_key),
             lease_token,
             result,
+            user_id=user_id,
         )
 
     def reconcile_operation(
@@ -108,6 +118,7 @@ class PostgreSQLTestIdempotencyStore:
         evidence,
         reconciled_by,
         reconciled_result=None,
+        user_id=None,
     ):
         return self.service.reconcile_operation(
             self._key(idempotency_key),
@@ -115,11 +126,12 @@ class PostgreSQLTestIdempotencyStore:
             evidence,
             reconciled_by,
             reconciled_result,
+            user_id=user_id,
         )
 
-    def get_reconciliation_history(self, idempotency_key):
+    def get_reconciliation_history(self, idempotency_key, user_id=None):
         return self.service.get_reconciliation_history(
-            self._key(idempotency_key)
+            self._key(idempotency_key), user_id=user_id
         )
 
     def expire_lease(self, idempotency_key):
@@ -148,7 +160,7 @@ class PostgreSQLTestIdempotencyStore:
 
                 return session.scalar(statement) is not None
 
-    def recover_expired_operations(self):
+    def recover_expired_operations(self, user_id=None):
         """
         Test-scoped recovery.
 

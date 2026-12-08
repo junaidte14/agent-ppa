@@ -22,6 +22,13 @@ from database.base import Base
 class AgentEvent(Base):
     __tablename__ = "agent_events"
 
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
     __table_args__ = (
         UniqueConstraint(
             "event_id",

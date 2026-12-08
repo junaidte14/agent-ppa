@@ -634,7 +634,7 @@ def test_save_checkpoint_rolls_back_messages_if_state_update_fails(
 
     # Simulate a failure when updating the execution state.
     # This happens AFTER the message insertion in save_checkpoint().
-    def fail_state_update(**kwargs):
+    def fail_state_update(*args, **kwargs):
         return False
 
     monkeypatch.setattr(

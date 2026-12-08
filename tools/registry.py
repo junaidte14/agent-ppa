@@ -1,3 +1,4 @@
+from database.tenant import get_current_user_id
 
 from typing import Any, Callable
 
@@ -144,6 +145,7 @@ def _cancel_claim(
 
     try:
         return idempotency_store.cancel(
+            user_id=get_current_user_id(),
             idempotency_key=idempotency_key,
             lease_token=lease_token,
             result=result,
@@ -161,7 +163,7 @@ def _recover_expired_claim() -> bool:
     """
 
     try:
-        idempotency_store.recover_expired_operations()
+        idempotency_store.recover_expired_operations(user_id=get_current_user_id())
         return True
     except SQLAlchemyError:
         return False
@@ -266,9 +268,10 @@ def execute_tool(
             # -------------------------------------------------
 
             existing = idempotency_store.lookup(
-                idempotency_key,
-                tool_name,
-                idempotency_arguments,
+                user_id=get_current_user_id(),
+                idempotency_key=idempotency_key,
+                tool_name=tool_name,
+                arguments=idempotency_arguments,
             )
 
             if existing is not None:
@@ -296,9 +299,10 @@ def execute_tool(
                 # -------------------------------------------------
 
                 claim = idempotency_store.claim(
-                    idempotency_key,
-                    tool_name,
-                    idempotency_arguments,
+                    user_id=get_current_user_id(),
+                    idempotency_key=idempotency_key,
+                    tool_name=tool_name,
+                    arguments=idempotency_arguments,
                 )
 
                 if claim["status"] != "new":
@@ -371,6 +375,7 @@ def execute_tool(
                             # -------------------------------------
 
                             renewed = idempotency_store.renew_lease(
+                                user_id=get_current_user_id(),
                                 idempotency_key=idempotency_key,
                                 lease_token=lease_token,
                             )
@@ -418,6 +423,7 @@ def execute_tool(
                                     try:
                                         finalized = (
                                             idempotency_store.finish(
+                                                user_id=get_current_user_id(),
                                                 idempotency_key=(
                                                     idempotency_key
                                                 ),
@@ -457,6 +463,7 @@ def execute_tool(
                                     try:
                                         finalized = (
                                             idempotency_store.finish(
+                                                user_id=get_current_user_id(),
                                                 idempotency_key=(
                                                     idempotency_key
                                                 ),

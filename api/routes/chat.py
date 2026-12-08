@@ -2,6 +2,7 @@
 import logging
 from uuid import UUID
 
+from api.dependencies.auth import get_current_user
 from fastapi import APIRouter, Depends, HTTPException
 from llm_interface import LLMRateLimitError
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api",
     tags=["Chat"],
+    dependencies=[Depends(get_current_user)],
 )
 
 
@@ -38,6 +40,7 @@ router = APIRouter(
 )
 def chat(
     request: ChatRequest,
+    current_user: dict = Depends(get_current_user),
     execution_service: AgentExecutionService = Depends(
         get_agent_execution_service
     ),
@@ -45,7 +48,7 @@ def chat(
     # Create a conversation when the frontend does not supply one.
     if request.conversation_id is None:
         try:
-            conversation = conversation_service.create_conversation()
+            conversation = conversation_service.create_conversation(user_id=current_user["id"])
 
             conversation_id = UUID(
                 conversation["id"]
@@ -65,7 +68,8 @@ def chat(
     # Load the conversation and its existing history.
     try:
         conversation = conversation_service.get_conversation(
-            conversation_id
+            user_id=current_user["id"],
+            conversation_id=conversation_id,
         )
 
     except Exception as error:

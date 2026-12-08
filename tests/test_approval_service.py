@@ -213,6 +213,7 @@ def test_create_approval_rolls_back_if_turn_transition_fails(
             turn_id,
             expected_status,
             new_status,
+            **kwargs,
         ):
             return False
 

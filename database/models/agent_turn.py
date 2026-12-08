@@ -19,6 +19,13 @@ from database.base import Base
 class AgentTurn(Base):
     __tablename__ = "agent_turns"
 
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
     __table_args__ = (
         CheckConstraint(
             "status IN "

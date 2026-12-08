@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.dependencies.chat import get_agent_execution_service
+from api.dependencies.auth import get_current_user
 from api.routes import activity as activity_route
 
 
@@ -271,7 +272,7 @@ class FakeActivityService:
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    def list_recent_events(self, limit=100, offset=0):
+    def list_recent_events(self, limit=100, offset=0, **kwargs):
         self.calls.append(("recent", limit, offset))
 
         return {
@@ -289,6 +290,7 @@ class FakeActivityService:
         conversation_id,
         limit=100,
         offset=0,
+        **kwargs,
     ):
         self.calls.append(
             ("conversation", conversation_id, limit, offset)
@@ -310,6 +312,7 @@ class FakeActivityService:
         agent_turn_id,
         limit=100,
         offset=0,
+        **kwargs,
     ):
         self.calls.append(
             ("turn", agent_turn_id, limit, offset)
@@ -332,7 +335,8 @@ class FakeActivityTurnService:
         self.turn_id = turn_id
         self.get_turn_calls = []
 
-    def get_turn(self, requested_id):
+    def get_turn(self, requested_id=None, **kwargs):
+        requested_id = kwargs.get("turn_id", requested_id)
         self.get_turn_calls.append(requested_id)
 
         if requested_id == self.turn_id:
@@ -356,6 +360,11 @@ def activity_api_context(monkeypatch):
     application = FastAPI()
     application.include_router(activity_route.router)
 
+    async def fake_current_user():
+        return {"id": uuid4(), "email": "activity@example.test",
+                "full_name": "Activity Test", "role": "user"}
+    application.dependency_overrides[get_current_user] = fake_current_user
+
     monkeypatch.setattr(
         activity_route,
         "agent_event_service",
@@ -365,9 +374,9 @@ def activity_api_context(monkeypatch):
     monkeypatch.setattr(
         activity_route.conversation_service,
         "get_conversation",
-        lambda requested_id: (
+        lambda requested_id=None, **kwargs: (
             {"id": str(conversation_id)}
-            if requested_id == conversation_id
+            if kwargs.get("conversation_id", requested_id) == conversation_id
             else None
         ),
     )

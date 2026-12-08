@@ -77,7 +77,7 @@ class FakeTurnService:
         self.saved_states = []
         self.next_status = "running"
 
-    def create_turn(self, conversation_id, execution_state):
+    def create_turn(self, conversation_id, execution_state, **kwargs):
         turn_id = uuid4()
 
         self.turns[str(turn_id)] = {
@@ -89,7 +89,7 @@ class FakeTurnService:
 
         return deepcopy(self.turns[str(turn_id)])
 
-    def get_turn(self, turn_id):
+    def get_turn(self, turn_id, **kwargs):
         return deepcopy(self.turns.get(str(turn_id)))
 
     def save_checkpoint(
@@ -98,6 +98,7 @@ class FakeTurnService:
         messages,
         message_keys,
         execution_state,
+        **kwargs,
     ):
         turn = self.turns[str(turn_id)]
 
@@ -115,7 +116,7 @@ class FakeTurnService:
 
         return {"turn": deepcopy(turn)}
 
-    def save_execution_state(self, turn_id, execution_state):
+    def save_execution_state(self, turn_id, execution_state, **kwargs):
         turn = self.turns[str(turn_id)]
 
         turn["execution_state"] = deepcopy(execution_state)
@@ -126,7 +127,7 @@ class FakeTurnService:
 
         return True
 
-    def resume_turn(self, turn_id):
+    def resume_turn(self, turn_id, **kwargs):
         turn = self.turns[str(turn_id)]
 
         if turn["status"] != "ready":
@@ -135,11 +136,11 @@ class FakeTurnService:
         turn["status"] = "running"
         return True
 
-    def complete_turn(self, turn_id):
+    def complete_turn(self, turn_id, **kwargs):
         self.turns[str(turn_id)]["status"] = "completed"
         return True
 
-    def fail_turn(self, turn_id):
+    def fail_turn(self, turn_id, **kwargs):
         self.turns[str(turn_id)]["status"] = "failed"
         return True
 
@@ -147,6 +148,7 @@ class FakeTurnService:
         self,
         turn_id,
         retry_after_at=None,
+        **kwargs,
     ):
         turn = self.turns.get(str(turn_id))
 
@@ -162,7 +164,7 @@ class FakeTurnService:
         return True
 
 
-    def resume_after_retry(self, turn_id):
+    def resume_after_retry(self, turn_id, **kwargs):
         turn = self.turns.get(str(turn_id))
 
         if turn is None:
@@ -199,6 +201,7 @@ class FakeApprovalService:
         idempotency_key,
         tool_name,
         arguments,
+        **kwargs,
     ):
         existing_id = self.keys.get(idempotency_key)
 
@@ -225,12 +228,12 @@ class FakeApprovalService:
 
         return deepcopy(approval)
 
-    def get_approval(self, approval_id):
+    def get_approval(self, approval_id, **kwargs):
         return deepcopy(
             self.approvals.get(str(approval_id))
         )
 
-    def get_by_idempotency_key(self, idempotency_key):
+    def get_by_idempotency_key(self, idempotency_key, **kwargs):
         approval_id = self.keys.get(idempotency_key)
 
         if approval_id is None:
@@ -238,7 +241,7 @@ class FakeApprovalService:
 
         return deepcopy(self.approvals[approval_id])
 
-    def decide_approval(self, approval_id, decision):
+    def decide_approval(self, approval_id, decision, **kwargs):
         approval = self.approvals[str(approval_id)]
 
         if approval["decision"] != "pending":
@@ -263,6 +266,7 @@ class FakeIdempotencyService:
         idempotency_key,
         tool_name=None,
         arguments=None,
+        **kwargs,
     ):
         operation = self.operations.get(idempotency_key)
 
@@ -286,6 +290,7 @@ class FakeIdempotencyService:
         tool_name,
         arguments,
         lease_duration_seconds=60,
+        **kwargs,
     ):
         existing = self.operations.get(idempotency_key)
 
@@ -314,6 +319,7 @@ class FakeIdempotencyService:
         lease_token,
         result,
         status="completed",
+        **kwargs,
     ):
         if not self.finish_results:
             return False
@@ -1916,8 +1922,9 @@ def test_retry_turn_records_retry_started_event(monkeypatch):
     assert turn["status"] == "waiting_for_retry"
 
     # Simulate the retry deadline having been reached.
-    # The real deadline behavior is tested by the turn-service tests.
-    def force_resume(turn_id):
+    def force_resume(*, user_id, turn_id):
+        assert user_id == service.user_id
+
         stored_turn = turns.turns[str(turn_id)]
         stored_turn["status"] = "running"
         stored_turn["retry_after_at"] = None
@@ -2079,7 +2086,8 @@ def test_failed_retry_transition_does_not_record_retry_started_event(
 
     turn_id = UUID(captured.value.turn_id)
 
-    def reject_resume(turn_id):
+    def reject_resume(*, user_id, turn_id):
+        assert user_id == service.user_id
         return False
 
     monkeypatch.setattr(

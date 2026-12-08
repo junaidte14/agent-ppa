@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 import logging
 from time import perf_counter
 
+from database.tenant import get_current_user_id
+
 from services.agent_event_service import (
     AgentEventService,
     agent_event_service,
@@ -87,7 +89,9 @@ class AgentExecutionService:
         policy: ToolPolicy = DEFAULT_TOOL_POLICY,
         system_prompt: str = SYSTEM_PROMPT,
         event_service_instance: AgentEventService = agent_event_service,
+        user_id: UUID | None = None,
     ):
+        self.user_id = user_id or get_current_user_id()
         self.llm = llm
         self.turn_service = turn_service
         self.approval_service = approval_service_instance
@@ -233,6 +237,7 @@ class AgentExecutionService:
         state: dict[str, Any],
     ) -> None:
         saved = self.turn_service.save_execution_state(
+                user_id=self.user_id,
             turn_id=turn_id,
             execution_state=state,
         )
@@ -251,6 +256,7 @@ class AgentExecutionService:
     ) -> None:
         if messages_to_persist:
             self.turn_service.save_checkpoint(
+                user_id=self.user_id,
                 turn_id=turn_id,
                 messages=messages_to_persist,
                 message_keys=message_keys,
@@ -305,12 +311,14 @@ class AgentExecutionService:
                 conversation_id = state.get("conversation_id")
 
             if conversation_id is None:
-                turn = self.turn_service.get_turn(turn_id)
+                turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
                 if turn is not None:
                     conversation_id = turn.get("conversation_id")
 
             self.event_service.record_event(
+                user_id=self.user_id,
                 event_id=event_id,
                 agent_turn_id=turn_id,
                 conversation_id=(
@@ -380,6 +388,7 @@ class AgentExecutionService:
         state["messages"].append(user_message_data)
 
         turn = self.turn_service.create_turn(
+                user_id=self.user_id,
             conversation_id=conversation_id,
             execution_state=state,
         )
@@ -411,13 +420,15 @@ class AgentExecutionService:
             raise
 
         except Exception:
-            current_turn = self.turn_service.get_turn(turn_id)
+            current_turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
             if (
                 current_turn is not None
                 and current_turn["status"] == "running"
             ):
-                self.turn_service.fail_turn(turn_id)
+                self.turn_service.fail_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
             raise
 
@@ -493,6 +504,7 @@ class AgentExecutionService:
 
                 try:
                     paused = self.turn_service.pause_for_retry(
+                user_id=self.user_id,
                         turn_id=turn_id,
                         retry_after_at=retry_after_at,
                     )
@@ -563,7 +575,8 @@ class AgentExecutionService:
                     ],
                 )
 
-                self.turn_service.complete_turn(turn_id)
+                self.turn_service.complete_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
                 self._record_event(
                     turn_id=turn_id,
@@ -604,7 +617,8 @@ class AgentExecutionService:
 
             self._save_state(turn_id, state)
 
-        self.turn_service.complete_turn(turn_id)
+        self.turn_service.complete_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         self._record_event(
             turn_id=turn_id,
@@ -855,6 +869,7 @@ class AgentExecutionService:
     ) -> dict[str, Any]:
 
         existing = self.idempotency_service.lookup(
+                user_id=self.user_id,
             idempotency_key=call_id,
             tool_name=tool.name,
             arguments=json_arguments,
@@ -868,6 +883,7 @@ class AgentExecutionService:
             )
 
         claim = self.idempotency_service.claim(
+                user_id=self.user_id,
             idempotency_key=call_id,
             tool_name=tool.name,
             arguments=json_arguments,
@@ -914,6 +930,7 @@ class AgentExecutionService:
 
             try:
                 finalized = self.idempotency_service.finish(
+                user_id=self.user_id,
                     idempotency_key=call_id,
                     lease_token=lease_token,
                     result=error_result,
@@ -961,6 +978,7 @@ class AgentExecutionService:
         # Persist successful execution.
         try:
             finalized = self.idempotency_service.finish(
+                user_id=self.user_id,
                 idempotency_key=call_id,
                 lease_token=lease_token,
                 result=result,
@@ -1121,6 +1139,7 @@ class AgentExecutionService:
         arguments = pending["arguments"]
 
         approval = self.approval_service.create_approval(
+                user_id=self.user_id,
             agent_turn_id=turn_id,
             idempotency_key=call_id,
             tool_name=tool_name,
@@ -1169,6 +1188,7 @@ class AgentExecutionService:
         """
 
         approval = self.approval_service.decide_approval(
+                user_id=self.user_id,
             approval_id=approval_id,
             decision=decision,
         )
@@ -1202,7 +1222,8 @@ class AgentExecutionService:
     ) -> dict[str, Any]:
 
         approval = self.approval_service.get_approval(
-            approval_id
+                user_id=self.user_id,
+            approval_id=approval_id
         )
 
         if approval is None:
@@ -1217,7 +1238,8 @@ class AgentExecutionService:
 
         turn_id = UUID(approval["agent_turn_id"])
 
-        turn = self.turn_service.get_turn(turn_id)
+        turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         if turn is None:
             raise AgentTurnNotFoundError(
@@ -1244,8 +1266,10 @@ class AgentExecutionService:
             }
 
         if turn["status"] == "ready":
-            self.turn_service.resume_turn(turn_id)
-            turn = self.turn_service.get_turn(turn_id)
+            self.turn_service.resume_turn(
+                user_id=self.user_id, turn_id=turn_id)
+            turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         elif turn["status"] != "running":
             raise InvalidAgentTurnStateError(
@@ -1427,7 +1451,8 @@ class AgentExecutionService:
         Recovery then continues from the saved execution state.
         Previously checkpointed tool results are not executed again.
         """
-        turn = self.turn_service.get_turn(turn_id)
+        turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         if turn is None:
             raise AgentTurnNotFoundError(
@@ -1442,6 +1467,7 @@ class AgentExecutionService:
         retry_after_at = turn.get("retry_after_at")
 
         resumed = self.turn_service.resume_after_retry(
+                user_id=self.user_id,
             turn_id=turn_id,
         )
 
@@ -1509,7 +1535,8 @@ class AgentExecutionService:
         turn_id: UUID,
     ) -> dict[str, Any]:
 
-        turn = self.turn_service.get_turn(turn_id)
+        turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         if turn is None:
             raise AgentTurnNotFoundError(
@@ -1583,7 +1610,8 @@ class AgentExecutionService:
         turn_id: UUID,
     ) -> dict[str, Any]:
 
-        turn = self.turn_service.get_turn(turn_id)
+        turn = self.turn_service.get_turn(
+                user_id=self.user_id, turn_id=turn_id)
 
         if turn is None:
             raise AgentTurnNotFoundError(
@@ -1614,7 +1642,8 @@ class AgentExecutionService:
                 )
 
             approval = self.approval_service.get_by_idempotency_key(
-                pending["tool_call_id"]
+                user_id=self.user_id,
+                idempotency_key=pending["tool_call_id"]
             )
 
             if approval is None:
@@ -1656,7 +1685,8 @@ class AgentExecutionService:
                 )
 
             approval = self.approval_service.get_by_idempotency_key(
-                pending["tool_call_id"]
+                user_id=self.user_id,
+                idempotency_key=pending["tool_call_id"]
             )
 
             if approval is None:
@@ -1687,7 +1717,8 @@ class AgentExecutionService:
 
             if pending is not None:
                 approval = self.approval_service.get_by_idempotency_key(
-                    pending["tool_call_id"]
+                    user_id=self.user_id,
+                    idempotency_key=pending["tool_call_id"]
                 )
 
                 if approval is None:

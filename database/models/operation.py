@@ -3,6 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    ForeignKey,
     CheckConstraint,
     DateTime,
     Index,
@@ -21,11 +22,15 @@ from database.base import Base
 class Operation(Base):
     __tablename__ = "operations"
 
+    user_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
     __table_args__ = (
-        UniqueConstraint(
-            "idempotency_key",
-            name="uq_operations_idempotency_key",
-        ),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_operations_user_id_idempotency_key"),
         CheckConstraint(
             "status IN "
             "('in_progress', 'completed', 'failed', "

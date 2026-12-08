@@ -1,12 +1,14 @@
 
 import json
-from datetime import datetime
+from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from database.connection import SessionLocal
+from database.tenant_session import require_user_id
 from database.models import Conversation, ConversationMessage
 from repositories.conversation_repository import ConversationRepository
 
@@ -24,6 +26,17 @@ class ConversationService:
         session_factory: sessionmaker = SessionLocal,
     ):
         self.session_factory = session_factory
+
+    @contextmanager
+    def _user_session(self, user_id: UUID):
+        user_id = require_user_id(user_id)
+        with self.session_factory() as session:
+            with session.begin():
+                session.execute(
+                    text("SELECT set_config('app.current_user_id', :user_id, true)"),
+                    {"user_id": str(user_id)},
+                )
+                yield session
 
     @staticmethod
     def _serialize_conversation(
@@ -115,134 +128,93 @@ class ConversationService:
     def create_conversation(
         self,
         title: str = "New conversation",
+        user_id: UUID | None = None,
     ) -> dict[str, Any]:
+        user_id = require_user_id(user_id)
         title = self._validate_title(title)
 
-        with self.session_factory() as session:
-            with session.begin():
-                conversation = ConversationRepository.create(
-                    session=session,
-                    title=title,
-                )
+        with self._user_session(user_id) as session:
+            conversation = ConversationRepository.create(
+                session=session, user_id=user_id, title=title,
+            )
+            result = self._serialize_conversation(conversation)
 
-                result = self._serialize_conversation(conversation)
-
-            return result
+        return result
 
     def get_conversation(
-        self,
-        conversation_id: UUID,
+        self, conversation_id: UUID, user_id: UUID | None = None,
     ) -> dict[str, Any] | None:
-        with self.session_factory() as session:
+        user_id = require_user_id(user_id)
+        with self._user_session(user_id) as session:
             conversation = ConversationRepository.get_by_id(
-                session=session,
-                conversation_id=conversation_id,
+                session=session, user_id=user_id, conversation_id=conversation_id,
             )
-
             if conversation is None:
                 return None
 
             messages = ConversationRepository.list_messages(
-                session=session,
-                conversation_id=conversation_id,
+                session=session, user_id=user_id, conversation_id=conversation_id,
             )
-
             return {
                 **self._serialize_conversation(conversation),
-                "messages": [
-                    self._serialize_message(message)
-                    for message in messages
-                ],
+                "messages": [self._serialize_message(message) for message in messages],
             }
 
     def list_conversations(
-        self,
-        limit: int = 20,
-        offset: int = 0,
+        self, limit: int = 20, offset: int = 0, user_id: UUID | None = None,
     ) -> dict[str, Any]:
+        user_id = require_user_id(user_id)
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100.")
-
         if offset < 0:
             raise ValueError("Offset cannot be negative.")
 
-        with self.session_factory() as session:
-            total = ConversationRepository.count_conversations(
-                session=session,
-            )
-
+        with self._user_session(user_id) as session:
+            total = ConversationRepository.count_conversations(session, user_id)
             conversations = ConversationRepository.list_conversations(
-                session=session,
-                limit=limit,
-                offset=offset,
+                session=session, user_id=user_id, limit=limit, offset=offset,
             )
-
             return {
-                "items": [
-                    self._serialize_conversation(conversation)
-                    for conversation in conversations
-                ],
-                "total": total,
-                "limit": limit,
-                "offset": offset,
+                "items": [self._serialize_conversation(item) for item in conversations],
+                "total": total, "limit": limit, "offset": offset,
             }
 
     def rename_conversation(
-        self,
-        conversation_id: UUID,
-        title: str,
+        self, conversation_id: UUID, title: str, user_id: UUID | None = None,
     ) -> dict[str, Any] | None:
+        user_id = require_user_id(user_id)
         title = self._validate_title(title)
+        with self._user_session(user_id) as session:
+            conversation = ConversationRepository.get_by_id(
+                session=session, user_id=user_id, conversation_id=conversation_id,
+            )
+            if conversation is None:
+                return None
+            conversation = ConversationRepository.update_title(
+                session=session, conversation=conversation, title=title,
+            )
+            return self._serialize_conversation(conversation)
 
-        with self.session_factory() as session:
-            with session.begin():
-                conversation = ConversationRepository.get_by_id(
-                    session=session,
-                    conversation_id=conversation_id,
-                )
+    def delete_conversation(self, conversation_id: UUID, user_id: UUID | None = None) -> bool:
+        user_id = require_user_id(user_id)
+        with self._user_session(user_id) as session:
+            conversation = ConversationRepository.get_by_id(
+                session=session, user_id=user_id, conversation_id=conversation_id,
+            )
+            if conversation is None:
+                return False
+            ConversationRepository.delete(session=session, conversation=conversation)
+        return True
 
-                if conversation is None:
-                    return None
-
-                conversation = ConversationRepository.update_title(
-                    session=session,
-                    conversation=conversation,
-                    title=title,
-                )
-
-                result = self._serialize_conversation(conversation)
-
-            return result
-
-    def delete_conversation(
-        self,
-        conversation_id: UUID,
-    ) -> bool:
-        with self.session_factory() as session:
-            with session.begin():
-                conversation = ConversationRepository.get_by_id(
-                    session=session,
-                    conversation_id=conversation_id,
-                )
-
-                if conversation is None:
-                    return False
-
-                ConversationRepository.delete(
-                    session=session,
-                    conversation=conversation,
-                )
-
-            return True
-
-    
     def append_messages(
         self,
         conversation_id: UUID,
         messages: list[dict[str, Any]],
         agent_turn_id: UUID | None = None,
         message_keys: list[str] | None = None,
+        user_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
+        user_id = require_user_id(user_id)
         if not isinstance(messages, list) or not messages:
             raise ValueError("Messages must be a non-empty list.")
 
@@ -287,72 +259,74 @@ class ConversationService:
                     "Message keys must be unique within a batch."
                 )
 
-        with self.session_factory() as session:
-            with session.begin():
-                conversation = ConversationRepository.get_by_id(
-                    session=session,
-                    conversation_id=conversation_id,
+        with self._user_session(user_id) as session:
+            conversation = ConversationRepository.get_by_id(
+                session=session,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+
+            if conversation is None:
+                raise LookupError("Conversation not found.")
+
+            existing_messages = ConversationRepository.list_messages(
+                session=session,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+
+            # Generate a title only for a new, untouched conversation.
+            if (
+                conversation.title == "New conversation"
+                and not existing_messages
+            ):
+                first_user_message = next(
+                    (
+                        message
+                        for message in normalized_messages
+                        if (
+                            message.get("role") == "user"
+                            and isinstance(message.get("content"), str)
+                            and message["content"].strip()
+                        )
+                    ),
+                    None,
                 )
 
-                if conversation is None:
-                    raise LookupError("Conversation not found.")
-
-                existing_messages = ConversationRepository.list_messages(
-                    session=session,
-                    conversation_id=conversation_id,
-                )
-
-                # Generate a title only for a new, untouched conversation.
-                if (
-                    conversation.title == "New conversation"
-                    and not existing_messages
-                ):
-                    first_user_message = next(
-                        (
-                            message
-                            for message in normalized_messages
-                            if (
-                                message.get("role") == "user"
-                                and isinstance(message.get("content"), str)
-                                and message["content"].strip()
-                            )
-                        ),
-                        None,
+                if first_user_message is not None:
+                    title = self._generate_title(
+                        first_user_message["content"]
                     )
 
-                    if first_user_message is not None:
-                        title = self._generate_title(
-                            first_user_message["content"]
-                        )
-
-                        ConversationRepository.update_title(
-                            session=session,
-                            conversation=conversation,
-                            title=title,
-                        )
-
-                saved_messages = []
-
-                for index, message in enumerate(normalized_messages):
-                    message_key = (
-                        message_keys[index]
-                        if message_keys is not None
-                        else None
-                    )
-
-                    saved_message = ConversationRepository.add_message(
+                    ConversationRepository.update_title(
                         session=session,
-                        conversation_id=conversation_id,
-                        message_data=message,
-                        agent_turn_id=(
-                            agent_turn_id if message_key is not None else None
-                        ),
-                        message_key=message_key,
+                        conversation=conversation,
+                        title=title,
                     )
 
-                    saved_messages.append(
-                        self._serialize_message(saved_message)
-                    )
+            saved_messages = []
+
+            for index, message in enumerate(normalized_messages):
+                message_key = (
+                    message_keys[index]
+                    if message_keys is not None
+                    else None
+                )
+
+                saved_message = ConversationRepository.add_message(
+                    session=session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    message_data=message,
+                    agent_turn_id=(
+                        agent_turn_id if message_key is not None else None
+                    ),
+                    message_key=message_key,
+                )
+
+                saved_messages.append(
+                    self._serialize_message(saved_message)
+                )
 
             return saved_messages
 

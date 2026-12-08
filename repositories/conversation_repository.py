@@ -24,9 +24,10 @@ class ConversationRepository:
     @staticmethod
     def create(
         session: Session,
+        user_id: UUID,
         title: str = "New conversation",
     ) -> Conversation:
-        conversation = Conversation(title=title)
+        conversation = Conversation(user_id=user_id, title=title)
 
         session.add(conversation)
         session.flush()
@@ -37,10 +38,12 @@ class ConversationRepository:
     @staticmethod
     def get_by_id(
         session: Session,
+        user_id: UUID,
         conversation_id: UUID,
     ) -> Conversation | None:
         statement = select(Conversation).where(
-            Conversation.id == conversation_id
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
         )
 
         return session.scalar(statement)
@@ -48,11 +51,13 @@ class ConversationRepository:
     @staticmethod
     def list_conversations(
         session: Session,
+        user_id: UUID,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Conversation]:
         statement = (
             select(Conversation)
+            .where(Conversation.user_id == user_id)
             .order_by(
                 Conversation.updated_at.desc(),
                 Conversation.id.asc(),
@@ -88,11 +93,21 @@ class ConversationRepository:
     @staticmethod
     def add_message(
         session: Session,
+        user_id: UUID,
         conversation_id: UUID,
         message_data: dict[str, Any],
         agent_turn_id: UUID | None = None,
         message_key: str | None = None,
     ) -> ConversationMessage:
+        owned_conversation = session.scalar(
+            select(Conversation.id).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+        )
+        if owned_conversation is None:
+            raise ValueError("Conversation not found for the authenticated user.")
+
         role = message_data.get("role")
 
         if not isinstance(role, str) or not role:
@@ -116,6 +131,7 @@ class ConversationRepository:
                 raise ValueError("Message key cannot exceed 255 characters.")
 
         values = {
+            "user_id": user_id,
             "conversation_id": conversation_id,
             "role": role,
             "content": content,
@@ -154,6 +170,7 @@ class ConversationRepository:
                 ).where(
                     ConversationMessage.agent_turn_id == agent_turn_id,
                     ConversationMessage.message_key == message_key,
+                    ConversationMessage.user_id == user_id,
                 )
 
                 saved_message = session.scalar(existing_statement)
@@ -180,7 +197,10 @@ class ConversationRepository:
         if agent_turn_id is None or inserted_id is not None:
             session.execute(
                 update(Conversation)
-                .where(Conversation.id == conversation_id)
+                .where(
+                    Conversation.id == conversation_id,
+                    Conversation.user_id == user_id,
+                )
                 .values(updated_at=func.now())
             )
 
@@ -191,12 +211,14 @@ class ConversationRepository:
     @staticmethod
     def list_messages(
         session: Session,
+        user_id: UUID,
         conversation_id: UUID,
     ) -> list[ConversationMessage]:
         statement = (
             select(ConversationMessage)
             .where(
-                ConversationMessage.conversation_id == conversation_id
+                ConversationMessage.user_id == user_id,
+                ConversationMessage.conversation_id == conversation_id,
             )
             .order_by(ConversationMessage.message_order.asc())
         )
@@ -204,7 +226,11 @@ class ConversationRepository:
         return list(session.scalars(statement).all())
 
     @staticmethod
-    def count_conversations(session: Session) -> int:
-        statement = select(func.count()).select_from(Conversation)
+    def count_conversations(session: Session, user_id: UUID) -> int:
+        statement = (
+            select(func.count())
+            .select_from(Conversation)
+            .where(Conversation.user_id == user_id)
+        )
 
         return session.scalar(statement) or 0

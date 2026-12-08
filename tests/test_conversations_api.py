@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 import api.main as app_module
 import api.routes.conversations as conversations_api
+from api.dependencies.auth import get_current_user
 
 
 CONVERSATION_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -60,6 +61,7 @@ class FakeConversationService:
         self,
         limit: int = 20,
         offset: int = 0,
+        **kwargs,
     ):
         all_conversations = [
             {
@@ -82,10 +84,13 @@ class FakeConversationService:
             "offset": offset,
         }
 
-    def get_conversation(self, conversation_id):
+    def get_conversation(self, conversation_id=None, **kwargs):
+        conversation_id = kwargs.get("conversation_id", conversation_id)
         return self.conversations.get(str(conversation_id))
 
-    def rename_conversation(self, conversation_id, title):
+    def rename_conversation(self, conversation_id=None, title=None, **kwargs):
+        conversation_id = kwargs.get("conversation_id", conversation_id)
+        title = kwargs.get("title", title)
         self.last_rename_arguments = {
             "conversation_id": conversation_id,
             "title": title,
@@ -104,7 +109,8 @@ class FakeConversationService:
             if key != "messages"
         }
 
-    def delete_conversation(self, conversation_id):
+    def delete_conversation(self, conversation_id=None, **kwargs):
+        conversation_id = kwargs.get("conversation_id", conversation_id)
         return self.conversations.pop(
             str(conversation_id),
             None,
@@ -121,8 +127,14 @@ def client(monkeypatch):
         fake_service,
     )
 
+    async def fake_current_user():
+        return {"id": __import__("uuid").uuid4(), "email": "api-test@example.test",
+                "full_name": "API Test", "role": "user"}
+    app_module.app.dependency_overrides[get_current_user] = fake_current_user
+
     with TestClient(app_module.app) as test_client:
         yield test_client, fake_service
+    app_module.app.dependency_overrides.clear()
 
 
 def test_list_conversations(client):

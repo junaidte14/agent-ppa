@@ -2,6 +2,7 @@
 import logging
 from uuid import UUID
 from api.dependencies.turn_locks import get_turn_lock
+from api.dependencies.auth import get_current_user
 from fastapi import APIRouter, Depends, HTTPException
 from llm_interface import LLMRateLimitError
 from api.dependencies.chat import get_agent_execution_service
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/approvals",
     tags=["Approvals"],
+    dependencies=[Depends(get_current_user)],
 )
 
 
@@ -62,12 +64,13 @@ def _completed_result(
 
 
 def _resume_approval(
+    user_id: UUID,
     approval_id: UUID,
     execution_service: AgentExecutionService,
     approval_service_instance: ApprovalService,
 ) -> dict:
     approval = approval_service_instance.get_approval(
-        approval_id
+        user_id=user_id, approval_id=approval_id
     )
 
     if approval is None:
@@ -85,7 +88,7 @@ def _resume_approval(
     turn_id = UUID(approval["agent_turn_id"])
 
     with get_turn_lock(turn_id):
-        turn = execution_service.turn_service.get_turn(turn_id)
+        turn = execution_service.turn_service.get_turn(user_id=user_id, turn_id=turn_id)
 
         if turn is None:
             raise HTTPException(
@@ -150,12 +153,11 @@ def _resume_approval(
     response_model=list[ApprovalResponse],
 )
 def list_pending_approvals(
-    service: ApprovalService = Depends(
-        get_approval_service
-    ),
+    current_user: dict = Depends(get_current_user),
+    service: ApprovalService = Depends(get_approval_service),
 ):
     try:
-        return service.list_pending()
+        return service.list_pending(user_id=current_user["id"])
 
     except Exception as error:
         logger.exception("Could not list pending approvals.")
@@ -174,6 +176,7 @@ def list_pending_approvals(
 def decide_approval(
     approval_id: UUID,
     request: ApprovalDecisionRequest,
+    current_user: dict = Depends(get_current_user),
     execution_service: AgentExecutionService = Depends(
         get_agent_execution_service
     ),
@@ -182,7 +185,7 @@ def decide_approval(
     ),
 ):
     existing = approval_service_instance.get_approval(
-        approval_id
+        user_id=current_user["id"], approval_id=approval_id
     )
 
     if existing is None:
@@ -206,7 +209,7 @@ def decide_approval(
             # Permit retries of the same decision.
             current_approval = (
                 approval_service_instance.get_approval(
-                    approval_id
+                    user_id=current_user["id"], approval_id=approval_id
                 )
             )
 
@@ -259,7 +262,7 @@ def decide_approval(
 
         # Always retrieve the canonical persisted approval record.
         approval = approval_service_instance.get_approval(
-            approval_id
+            user_id=current_user["id"], approval_id=approval_id
         )
 
         if approval is None:
@@ -270,6 +273,7 @@ def decide_approval(
 
         # The decision is committed before execution resumes.
         result = _resume_approval(
+            user_id=current_user["id"],
             approval_id=approval_id,
             execution_service=execution_service,
             approval_service_instance=approval_service_instance,
@@ -290,6 +294,7 @@ def decide_approval(
 )
 def resume_approval(
     approval_id: UUID,
+    current_user: dict = Depends(get_current_user),
     execution_service: AgentExecutionService = Depends(
         get_agent_execution_service
     ),
@@ -298,7 +303,7 @@ def resume_approval(
     ),
 ):
     approval = approval_service_instance.get_approval(
-        approval_id
+        user_id=current_user["id"], approval_id=approval_id
     )
 
     if approval is None:
@@ -308,6 +313,7 @@ def resume_approval(
         )
 
     result = _resume_approval(
+        user_id=current_user["id"],
         approval_id=approval_id,
         execution_service=execution_service,
         approval_service_instance=approval_service_instance,

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import api.main as app_module
 import api.routes.chat as chat_api
 import api.routes.approvals as approvals_api
+from api.dependencies.auth import get_current_user
 
 from api.dependencies.chat import get_agent_execution_service
 from services.approval_service import ApprovalAlreadyDecidedError
@@ -17,7 +18,7 @@ class FakeConversationService:
     def __init__(self):
         self.conversations = {}
 
-    def create_conversation(self, title="New conversation"):
+    def create_conversation(self, title="New conversation", **kwargs):
         conversation_id = uuid4()
 
         conversation = {
@@ -29,7 +30,7 @@ class FakeConversationService:
 
         return conversation
 
-    def get_conversation(self, conversation_id):
+    def get_conversation(self, conversation_id, **kwargs):
         return self.conversations.get(
             UUID(str(conversation_id))
         )
@@ -43,10 +44,10 @@ class FakeApprovalService:
         self.approvals[UUID(approval["id"])] = approval
         return approval
 
-    def get_approval(self, approval_id):
+    def get_approval(self, approval_id, **kwargs):
         return self.approvals.get(UUID(str(approval_id)))
 
-    def list_pending(self, agent_turn_id=None):
+    def list_pending(self, agent_turn_id=None, **kwargs):
         approvals = [
             approval
             for approval in self.approvals.values()
@@ -67,7 +68,7 @@ class FakeTurnService:
     def __init__(self):
         self.turns = {}
 
-    def get_turn(self, turn_id):
+    def get_turn(self, turn_id, **kwargs):
         return self.turns.get(UUID(str(turn_id)))
 
 
@@ -240,6 +241,11 @@ def client(
     app_module.app.dependency_overrides[
         approvals_api.get_approval_service
     ] = lambda: fake_approval_service
+
+    async def fake_current_user():
+        return {"id": uuid4(), "email": "api-test@example.test",
+                "full_name": "API Test", "role": "user"}
+    app_module.app.dependency_overrides[get_current_user] = fake_current_user
 
     with TestClient(app_module.app) as test_client:
         yield test_client

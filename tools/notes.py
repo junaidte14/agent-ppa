@@ -3,6 +3,8 @@ import json
 from typing import Any
 from uuid import UUID
 
+from database.tenant import get_current_user_id
+
 from tools.base import Tool
 from tools.schemas import (
     CreateNoteInput,
@@ -12,7 +14,25 @@ from tools.schemas import (
     ListNotesInput,
     SearchNotesInput,
 )
+
 from services.notes_service import notes_service
+
+
+def _current_user_id() -> UUID:
+    """
+    Resolve the authenticated user from the request context.
+
+    Agent note tools must never operate without an identity.
+    """
+
+    user_id = get_current_user_id()
+
+    if user_id is None:
+        raise PermissionError(
+            "Authenticated user context is required for note operations."
+        )
+
+    return user_id
 
 
 def _json_result(data: dict[str, Any]) -> str:
@@ -26,7 +46,9 @@ def create_note(
     title: str,
     content: str,
 ) -> str:
+
     note = notes_service.create_note(
+        user_id=_current_user_id(),
         title=title,
         content=content,
     )
@@ -40,7 +62,9 @@ def create_note(
 def get_note(
     note_id: UUID,
 ) -> str:
+
     note = notes_service.get_note(
+        user_id=_current_user_id(),
         note_id=note_id,
     )
 
@@ -61,7 +85,9 @@ def update_note(
     title: str | None = None,
     content: str | None = None,
 ) -> str:
+
     note = notes_service.update_note(
+        user_id=_current_user_id(),
         note_id=note_id,
         title=title,
         content=content,
@@ -82,7 +108,9 @@ def update_note(
 def delete_note(
     note_id: UUID,
 ) -> str:
+
     deleted = notes_service.delete_note(
+        user_id=_current_user_id(),
         note_id=note_id,
     )
 
@@ -97,11 +125,14 @@ def delete_note(
         "note_id": str(note_id),
     })
 
+
 def list_notes(
     limit: int = 20,
     offset: int = 0,
 ) -> str:
+
     result = notes_service.list_notes(
+        user_id=_current_user_id(),
         limit=limit,
         offset=offset,
     )
@@ -117,7 +148,9 @@ def search_notes(
     limit: int = 20,
     offset: int = 0,
 ) -> str:
+
     result = notes_service.search_notes(
+        user_id=_current_user_id(),
         query=query,
         limit=limit,
         offset=offset,
@@ -128,18 +161,23 @@ def search_notes(
         **result,
     })
 
+
 def check_note_exists(
     arguments: dict[str, Any],
 ) -> str | None:
     """
     Prevent approval requests for notes that do not exist.
 
-    The same check is performed again immediately before
-    executing an approved deletion.
+    The same ownership check is performed again immediately
+    before executing an approved deletion.
     """
+
     note_id = arguments["note_id"]
 
-    note = notes_service.get_note(note_id)
+    note = notes_service.get_note(
+        user_id=_current_user_id(),
+        note_id=note_id,
+    )
 
     if note is None:
         return _json_result({
@@ -182,9 +220,7 @@ NOTE_TOOLS = [
     ),
     Tool(
         name="delete_note",
-        description=(
-            "Permanently delete an existing note. "
-        ),
+        description="Permanently delete an existing note.",
         args_schema=DeleteNoteInput,
         function=delete_note,
         required_permission="notes:delete",
@@ -194,7 +230,8 @@ NOTE_TOOLS = [
     Tool(
         name="list_notes",
         description=(
-            "List saved notes, ordered by most recently updated. "
+            "List the authenticated user's saved notes, "
+            "ordered by most recently updated. "
             "Supports pagination using limit and offset."
         ),
         args_schema=ListNotesInput,
@@ -204,9 +241,9 @@ NOTE_TOOLS = [
     Tool(
         name="search_notes",
         description=(
-            "Search saved notes by matching text in their titles "
-            "or content. Search is case-insensitive and supports "
-            "pagination using limit and offset."
+            "Search the authenticated user's notes by matching "
+            "text in their titles or content. "
+            "Supports pagination using limit and offset."
         ),
         args_schema=SearchNotesInput,
         function=search_notes,

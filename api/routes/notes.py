@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from api.dependencies.auth import get_current_user
 from api.schemas.notes import (
     CreateNoteRequest,
     DeleteNoteResponse,
@@ -21,10 +22,6 @@ router = APIRouter(
 )
 
 
-# ---------------------------------------------------------
-# Dependencies
-# ---------------------------------------------------------
-
 def get_notes_service() -> NotesService:
     return notes_service
 
@@ -40,10 +37,12 @@ def get_notes_service() -> NotesService:
 )
 def create_note(
     request: CreateNoteRequest,
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
     try:
         return service.create_note(
+            user_id=current_user["id"],
             title=request.title,
             content=request.content,
         )
@@ -66,9 +65,11 @@ def create_note(
 def list_notes(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
     return service.list_notes(
+        user_id=current_user["id"],
         limit=limit,
         offset=offset,
     )
@@ -86,10 +87,12 @@ def search_notes(
     q: str = Query(min_length=1, max_length=200),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
     try:
         return service.search_notes(
+            user_id=current_user["id"],
             query=q,
             limit=limit,
             offset=offset,
@@ -112,9 +115,13 @@ def search_notes(
 )
 def get_note(
     note_id: UUID,
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
-    note = service.get_note(note_id=note_id)
+    note = service.get_note(
+        user_id=current_user["id"],
+        note_id=note_id,
+    )
 
     if note is None:
         raise HTTPException(
@@ -136,10 +143,12 @@ def get_note(
 def update_note(
     note_id: UUID,
     request: UpdateNoteRequest,
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
     try:
         note = service.update_note(
+            user_id=current_user["id"],
             note_id=note_id,
             title=request.title,
             content=request.content,
@@ -170,9 +179,13 @@ def update_note(
 )
 def delete_note(
     note_id: UUID,
+    current_user: dict = Depends(get_current_user),
     service: NotesService = Depends(get_notes_service),
 ):
-    deleted = service.delete_note(note_id=note_id)
+    deleted = service.delete_note(
+        user_id=current_user["id"],
+        note_id=note_id,
+    )
 
     if not deleted:
         raise HTTPException(
