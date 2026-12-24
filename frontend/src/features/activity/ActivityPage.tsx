@@ -7,7 +7,6 @@ import {
 } from "../../services/activityService";
 
 import ActivityTimeline from "./ActivityTimeline";
-import ResearchDashboard from "./ResearchDashboard";
 
 import "../../styles/activity.css";
 
@@ -123,22 +122,9 @@ export default function ActivityPage() {
           Activity
         </button>
 
-        <button
-          id="research-tab"
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "research"}
-          aria-controls="research-panel"
-          className={`activity-tab ${
-            activeTab === "research" ? "activity-tab--active" : ""
-          }`}
-          onClick={() => setActiveTab("research")}
-        >
-          Research Dashboard
-        </button>
       </div>
 
-      {activeTab === "activity" ? (
+      { activeTab === "activity" && 
         <div
           id="activity-panel"
           role="tabpanel"
@@ -199,15 +185,7 @@ export default function ActivityPage() {
             </>
           )}
         </div>
-      ) : (
-        <div
-          id="research-panel"
-          role="tabpanel"
-          aria-labelledby="research-tab"
-        >
-          <ResearchDashboard />
-        </div>
-      )}
+      }
     </section>
   );
 }

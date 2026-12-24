@@ -1,0 +1,78 @@
+{
+  "evaluation": "evaluation_1",
+  "benchmark": "BFCL",
+  "category": "simple_python",
+  "test_id": "simple_python_2",
+  "model": "groq/openai/gpt-oss-20b",
+  "bfcl_version": "2026.3.23",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Calculate the hypotenuse of a right triangle given the lengths of the other two sides as 4 and 5."
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "math.hypot",
+        "description": "Calculate the Euclidean norm, sqrt(sum(squares)), the length of the vector from the origin to point (x, y) which is the hypotenuse of the right triangle.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer",
+              "description": "The x-coordinate value."
+            },
+            "y": {
+              "type": "integer",
+              "description": "The y-coordinate value."
+            },
+            "z": {
+              "type": "integer",
+              "description": "Optional. The z-coordinate value. Default is 0."
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ]
+        }
+      }
+    }
+  ],
+  "ground_truth": {
+    "id": "simple_python_2",
+    "ground_truth": [
+      {
+        "math.hypot": {
+          "x": [
+            4
+          ],
+          "y": [
+            5
+          ],
+          "z": [
+            "",
+            0
+          ]
+        }
+      }
+    ]
+  },
+  "response": {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {
+        "id": "fc_85f35b60-4c4e-4b6d-ae30-8510cf555482",
+        "type": "function",
+        "function": {
+          "name": "math.hypot",
+          "arguments": "{\"x\":4,\"y\":5}"
+        }
+      }
+    ]
+  },
+  "tool_execution_performed": false
+}

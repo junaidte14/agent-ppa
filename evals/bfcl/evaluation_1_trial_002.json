@@ -1,0 +1,62 @@
+{
+  "evaluation": "evaluation_1",
+  "benchmark": "BFCL",
+  "category": "simple_python",
+  "test_id": "simple_python_1",
+  "model": "groq/openai/gpt-oss-20b",
+  "bfcl_version": "2026.3.23",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Calculate the factorial of 5 using math functions."
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "math.factorial",
+        "description": "Calculate the factorial of a given number.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "integer",
+              "description": "The number for which factorial needs to be calculated."
+            }
+          },
+          "required": [
+            "number"
+          ]
+        }
+      }
+    }
+  ],
+  "ground_truth": {
+    "id": "simple_python_1",
+    "ground_truth": [
+      {
+        "math.factorial": {
+          "number": [
+            5
+          ]
+        }
+      }
+    ]
+  },
+  "response": {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {
+        "id": "fc_0d09d9e8-6e34-4fb7-b8aa-91cc6febb4d9",
+        "type": "function",
+        "function": {
+          "name": "math.factorial",
+          "arguments": "{\"number\":5}"
+        }
+      }
+    ]
+  },
+  "tool_execution_performed": false
+}

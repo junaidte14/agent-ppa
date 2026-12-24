@@ -1,0 +1,78 @@
+{
+  "evaluation": "evaluation_1",
+  "benchmark": "BFCL",
+  "category": "simple_python",
+  "test_id": "simple_python_0",
+  "model": "groq/openai/gpt-oss-20b",
+  "bfcl_version": "2026.3.23",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Find the area of a triangle with a base of 10 units and height of 5 units."
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "calculate_triangle_area",
+        "description": "Calculate the area of a triangle given its base and height.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "base": {
+              "type": "integer",
+              "description": "The base of the triangle."
+            },
+            "height": {
+              "type": "integer",
+              "description": "The height of the triangle."
+            },
+            "unit": {
+              "type": "string",
+              "description": "The unit of measure (defaults to 'units' if not specified)"
+            }
+          },
+          "required": [
+            "base",
+            "height"
+          ]
+        }
+      }
+    }
+  ],
+  "ground_truth": {
+    "id": "simple_python_0",
+    "ground_truth": [
+      {
+        "calculate_triangle_area": {
+          "base": [
+            10
+          ],
+          "height": [
+            5
+          ],
+          "unit": [
+            "units",
+            ""
+          ]
+        }
+      }
+    ]
+  },
+  "response": {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {
+        "id": "fc_8199e49f-9907-4828-968c-f6e2e53e8a4c",
+        "type": "function",
+        "function": {
+          "name": "calculate_triangle_area",
+          "arguments": "{\"base\":10,\"height\":5}"
+        }
+      }
+    ]
+  },
+  "tool_execution_performed": false
+}
