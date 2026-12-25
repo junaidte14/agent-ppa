@@ -77,7 +77,7 @@ def test_user_owned_agent_resources_are_isolated(isolated_test_tenant):
         with pytest.raises(PermissionError):
             notes.get_note(__import__("uuid").UUID(note_a["id"]), user_id=user_a)
         note_b = notes.create_note("B note", "private to B", user_id=user_b)
-        assert settings.get(user_id=user_b)["model"] == "openai/gpt-4o-mini"
+        assert settings.get(user_id=user_b)["model"] == "groq/openai/gpt-oss-20b"
         conversation_b = conversations.create_conversation("B conversation", user_id=user_b)
 
         assert [x["id"] for x in notes.list_notes(user_id=user_b)["notes"]] == [note_b["id"]]

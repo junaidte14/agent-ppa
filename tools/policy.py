@@ -20,5 +20,7 @@ DEFAULT_TOOL_POLICY = ToolPolicy(
         "notes:read",
         "notes:update",
         "notes:delete",
+        "code:read",
+        "git:read",
     })
 )

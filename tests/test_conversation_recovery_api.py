@@ -78,7 +78,7 @@ def app(monkeypatch, conversation_id, isolated_test_tenant):
 
     async def fake_current_user():
         return {"id": isolated_test_tenant, "email": "api-test@example.test",
-                "full_name": "API Test", "role": "user"}
+                "full_name": "API Test", "role": "admin"}
     application.dependency_overrides[get_current_user] = fake_current_user
 
     monkeypatch.setattr(
@@ -291,7 +291,6 @@ def test_recovery_rejects_nonexistent_conversation(
     response = client.post(
         f"/api/conversations/{missing_id}/recover"
     )
-
     assert response.status_code == 404
     assert response.json()["detail"] == "Conversation not found."
 

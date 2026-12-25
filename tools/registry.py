@@ -17,6 +17,7 @@ from tools.date_time import get_current_datetime
 from tools.text_analyzer import analyze_text
 from tools.messaging import send_message
 from tools.notes import NOTE_TOOLS
+from tools.code import CODE_TOOLS
 
 from tools.schemas import (
     CalculatorInput,
@@ -76,6 +77,7 @@ TOOLS = [
 ]
 
 TOOLS.extend(NOTE_TOOLS)
+TOOLS.extend(CODE_TOOLS)
 
 TOOL_REGISTRY = {
     tool.name: tool for tool in TOOLS
