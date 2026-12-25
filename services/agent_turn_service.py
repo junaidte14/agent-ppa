@@ -11,7 +11,7 @@ from database.models import AgentTurn, Conversation
 from database.tenant_session import tenant_session, require_user_id
 from repositories.agent_turn_repository import AgentTurnRepository
 from repositories.conversation_repository import ConversationRepository
-
+from services.conversation_service import ConversationService
 
 class ConversationNotFoundError(Exception): pass
 class ActiveAgentTurnError(Exception): pass
@@ -81,12 +81,25 @@ class AgentTurnService:
             if turn is None: return None
             if turn.status != "running":
                 raise InvalidAgentTurnStateError(f"Cannot checkpoint a {turn.status} turn. Only running turns can be checkpointed.")
+            
             persisted = []
             for message, key in zip(normalized, message_keys):
+                ConversationService.update_title_from_first_message(
+                    session=session,
+                    conversation_id=turn.conversation_id,
+                    user_id=user_id,
+                    message=message,
+                )
                 saved = ConversationRepository.add_message(
-                    session=session, user_id=user_id, conversation_id=turn.conversation_id,
-                    message_data=message, agent_turn_id=turn.id, message_key=key)
+                    session=session,
+                    user_id=user_id,
+                    conversation_id=turn.conversation_id,
+                    message_data=message,
+                    agent_turn_id=turn.id,
+                    message_key=key,
+                )
                 persisted.append(str(saved.id))
+
             if not AgentTurnRepository.update_execution_state(session, turn.id, execution_state, user_id=user_id):
                 raise InvalidAgentTurnStateError("Could not update the agent execution state.")
             session.refresh(turn)

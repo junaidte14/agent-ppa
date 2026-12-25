@@ -1,11 +1,10 @@
-
 import json
 from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text, select
+from sqlalchemy.orm import sessionmaker, Session
 
 from database.connection import SessionLocal
 from database.tenant_session import require_user_id
@@ -275,35 +274,6 @@ class ConversationService:
                 conversation_id=conversation_id,
             )
 
-            # Generate a title only for a new, untouched conversation.
-            if (
-                conversation.title == "New conversation"
-                and not existing_messages
-            ):
-                first_user_message = next(
-                    (
-                        message
-                        for message in normalized_messages
-                        if (
-                            message.get("role") == "user"
-                            and isinstance(message.get("content"), str)
-                            and message["content"].strip()
-                        )
-                    ),
-                    None,
-                )
-
-                if first_user_message is not None:
-                    title = self._generate_title(
-                        first_user_message["content"]
-                    )
-
-                    ConversationRepository.update_title(
-                        session=session,
-                        conversation=conversation,
-                        title=title,
-                    )
-
             saved_messages = []
 
             for index, message in enumerate(normalized_messages):
@@ -329,5 +299,58 @@ class ConversationService:
                 )
 
             return saved_messages
+
+    @staticmethod
+    def update_title_from_first_message(
+        session: Session,
+        conversation_id: UUID,
+        user_id: UUID,
+        message: dict[str, Any],
+    ) -> None:
+
+        if message.get("role") != "user":
+            return
+
+        content = message.get("content")
+
+        if not isinstance(content, str) or not content.strip():
+            return
+
+        statement = (
+            select(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+            .with_for_update()
+        )
+
+        conversation = session.scalar(statement)
+
+        if conversation is None:
+            return
+
+        if conversation.title != "New conversation":
+            return
+
+        existing_messages = ConversationRepository.list_messages(
+            session=session,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+
+        if existing_messages:
+            return
+
+        title = " ".join(content.split())
+
+        if len(title) > 60:
+            title = title[:57].rstrip() + "..."
+
+        ConversationRepository.update_title(
+            session=session,
+            conversation=conversation,
+            title=title,
+        )
 
 conversation_service = ConversationService()
