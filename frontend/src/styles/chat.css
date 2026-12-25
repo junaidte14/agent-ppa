@@ -726,9 +726,27 @@
 ========================================================= */
 
 .chat-typing-indicator {
+  display: flex;
   flex-shrink: 0;
+  align-items: center;
+  gap: 9px;
+
+  padding: 10px 14px;
+
   color: var(--text-secondary);
   font-size: 13px;
+  line-height: 1.5;
+}
+
+.chat-thinking-description {
+  color: var(--text-secondary);
+  opacity: 0.75;
+  font-size: 12px;
+}
+
+.chat-typing-indicator .approval-spinner {
+  flex-shrink: 0;
+  color: var(--blue);
 }
 
 .chat-error {

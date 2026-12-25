@@ -137,50 +137,28 @@ function formatRetryDeadline(
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   const [conversationId, setConversationId] = useState<string>();
-
-  const [isLoadingConversation, setIsLoadingConversation] =
-    useState(false);
-
-  const [isRecoveringTurn, setIsRecoveringTurn] =
-    useState(false);
-
-  const [isRetryingTurn, setIsRetryingTurn] =
-    useState(false);
-
-  const [isWaitingForRetry, setIsWaitingForRetry] =
-    useState(false);
-
-  const [retryAfterAt, setRetryAfterAt] =
-    useState<string | null>(null);
-
-  const [isRetryDeadlineReached, setIsRetryDeadlineReached] =
-    useState(false);
-
+  const [isLoadingConversation, setIsLoadingConversation] = useState(false);
+  const [isRecoveringTurn, setIsRecoveringTurn] = useState(false);
+  const [isRetryingTurn, setIsRetryingTurn] = useState(false);
+  const [isWaitingForRetry, setIsWaitingForRetry] = useState(false);
+  const [retryAfterAt, setRetryAfterAt] = useState<string | null>(null);
+  const [isRetryDeadlineReached, setIsRetryDeadlineReached] = useState(false);
   const [isSending, setIsSending] = useState(false);
-
   const [error, setError] = useState<string | null>(null);
-
-  const [activeApproval, setActiveApproval] =
-    useState<Approval | null>(null);
-
-  const [isDecidingApproval, setIsDecidingApproval] =
-    useState(false);
-
+  const [activeApproval, setActiveApproval] = useState<Approval | null>(null);
+  const [isDecidingApproval, setIsDecidingApproval] = useState(false);
   const [
     approvalDecisionToRetry,
     setApprovalDecisionToRetry,
   ] = useState<ApprovalDecision | null>(null);
-
   const {
     selectedConversationId,
     selectConversation,
     clearSelectedConversation,
     refreshConversations,
   } = useConversationContext();
-
-  // Prevent an older conversation request from replacing
-  // a newer selection.
   const conversationRequestId = useRef(0);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!isWaitingForRetry) {
@@ -217,6 +195,22 @@ export default function ChatPage() {
       window.clearTimeout(timeoutId);
     };
   }, [isWaitingForRetry, retryAfterAt]);
+
+  // Automatically scroll to the latest message or status indicator.
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({
+      behavior: isLoadingConversation ? "instant" : "smooth",
+      block: "end",
+    });
+  }, [
+    messages,
+    isLoadingConversation,
+    isSending,
+    isRecoveringTurn,
+    isRetryingTurn,
+    isWaitingForRetry,
+    activeApproval,
+  ]);
 
   async function refreshTranscript(
     selectedId: string,
@@ -743,6 +737,20 @@ export default function ChatPage() {
               ))
             )}
 
+            {isSending && (
+              <div className="chat-typing-indicator">
+                <Loader2
+                  size={16}
+                  className="approval-spinner"
+                />
+
+                <span>Thinking...</span>
+                <span className="chat-thinking-description">
+                  Working on your request
+                </span>
+              </div>
+            )}
+
             {isRecoveringTurn && (
               <div className="chat-typing-indicator">
                 <Loader2
@@ -913,6 +921,7 @@ export default function ChatPage() {
                 )}
               </div>
             )}
+            <div ref={messagesEndRef} />
           </div>
 
           {error && (
